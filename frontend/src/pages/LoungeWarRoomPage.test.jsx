@@ -1,0 +1,339 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import LoungeWarRoomPage from './LoungeWarRoomPage';
+
+// Mock AuthContext
+const mockUser = {
+  id: 'u_101',
+  displayName: 'DJ Nova',
+  role: 'host',
+  email: 'host@spotify-intern.local',
+};
+
+vi.mock('../context/AuthContext', () => ({
+  useAuth: () => ({
+    user: mockUser,
+    isAuthenticated: true,
+  }),
+}));
+
+// Mock httpClient
+const mockLoungeDetail = {
+  loungeId: 'lounge_test_888',
+  vibeProfile: 'Peak-Hour Festival House',
+  inviteCode: 'SP-FEST',
+  hostUserId: 'u_101',
+  hostDisplayName: 'DJ Nova',
+  status: 'live',
+  isLocked: false,
+  maxParticipants: 50,
+  peakParticipants: 32,
+  participantCount: 14,
+  participants: [
+    { userId: 'u_101', displayName: 'DJ Nova', role: 'host', isMuted: false },
+    { userId: 'u_202', displayName: 'Alex', role: 'listener', isMuted: false },
+    { userId: 'u_303', displayName: 'Pulse', role: 'co_dj', isMuted: false },
+  ],
+  nowPlaying: {
+    trackId: 't_2001',
+    title: 'Starlight Anthem',
+    artist: 'Celestial Sound',
+    bpm: 128,
+    camelotKey: '8B',
+    energy: 0.94,
+    valence: 0.72,
+    durationSeconds: 210,
+    audioAssetUrl: '/audio/t_2001.mp3',
+  },
+  nextUp: [
+    {
+      queueEntryId: 'qe_99',
+      trackId: 't_2002',
+      title: 'Neon Odyssey',
+      artist: 'Hyperion',
+      bpm: 126,
+      camelotKey: '9B',
+      energy: 0.88,
+      voteCount: 4,
+    },
+  ],
+  settings: {
+    bpmTolerancePct: 8,
+    aiVerbosity: 'normal',
+    soundclashEnabled: true,
+  },
+};
+
+vi.mock('../api/httpClient', () => ({
+  default: {
+    get: vi.fn(),
+    post: vi.fn(),
+  },
+  resolveAssetUrl: (url) => url || '',
+}));
+
+import httpClient from '../api/httpClient';
+
+// Mock useLoungeWebSocket
+let mockWsState = {};
+
+vi.mock('../hooks/useLoungeWebSocket', () => ({
+  useLoungeWebSocket: () => mockWsState,
+}));
+
+describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B — REQ-020, REQ-021, REQ-029, REQ-060, REQ-061)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    httpClient.get.mockResolvedValue(mockLoungeDetail);
+
+    mockWsState = {
+      connectionStatus: 'connected',
+      latencyMs: 28,
+      lastError: null,
+      nowPlaying: null, // falls back to REST lounge.nowPlaying
+      queue: [],
+      queueVersion: 1,
+      hostStatus: {
+        status: 'connected',
+        activeHostUserId: 'u_101',
+        mutationsFrozen: false,
+      },
+      voteTrack: vi.fn(),
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+  });
+
+  it('renders prompt when loungeId is not provided', () => {
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage loungeId={null} onBackToLobby={() => {}} />
+    );
+    expect(html).toContain('Select or join a DJ Lounge from the Lobby first.');
+    expect(html).toContain('Back to Lobby');
+  });
+
+  it('renders loading state initially while fetching lounge detail without initialLounge', () => {
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage loungeId="lounge_test_888" onBackToLobby={() => {}} />
+    );
+    expect(html).toContain('Loading DJ Lounge War Room...');
+  });
+
+  it('renders complete realtime war room with header, deck, live queue, and participants', () => {
+    mockWsState.nowPlaying = {
+      trackId: 't_realtime',
+      title: 'Realtime Hyperdrive',
+      artist: 'Acoustic AI',
+      bpm: 130,
+      camelotKey: '11B',
+      energy: 0.96,
+      valence: 0.8,
+      durationSeconds: 195,
+      audioAssetUrl: '/audio/realtime.mp3',
+    };
+    mockWsState.queue = [
+      {
+        queueEntryId: 'qe_rt1',
+        trackId: 't_rt_next',
+        title: 'Deep Horizon',
+        artist: 'Pulse Sub',
+        bpm: 125,
+        camelotKey: '7A',
+        energy: 0.75,
+        voteCount: 7,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    // 1. Header & Connection status
+    expect(html).toContain('lounge_test_888');
+    expect(html).toContain('LIVE');
+    expect(html).toContain('Peak-Hour Festival House');
+    expect(html).toContain('DJ Nova');
+    expect(html).toContain('SP-FEST');
+    expect(html).toContain('🟢 LIVE (28ms)');
+    expect(html).toContain('Participants: 14 / 50');
+
+    // 2. Now Playing Deck (realtime track used)
+    expect(html).toContain('Now Playing Deck');
+    expect(html).toContain('Realtime Hyperdrive');
+    expect(html).toContain('Acoustic AI');
+    expect(html).toContain('130 BPM');
+    expect(html).toContain('Key 11B');
+    expect(html).toContain('Energy 0.96');
+
+    // 3. Live Queue Card (realtime queue item used)
+    expect(html).toContain('Next Up Queue (1)');
+    expect(html).toContain('v1');
+    expect(html).toContain('#1');
+    expect(html).toContain('Deep Horizon');
+    expect(html).toContain('Pulse Sub');
+    expect(html).toContain('▲ 7');
+    expect(html).toContain('▲ Vote');
+
+    // 4. Room Participants (existing REST presence preserved)
+    expect(html).toContain('Room Participants (3)');
+    expect(html).toContain('DJ Nova');
+    expect(html).toContain('Alex');
+    expect(html).toContain('Pulse');
+  });
+
+  it('renders host disconnect mutation frozen banner and disables voting when host status is host_disconnected (REQ-029)', () => {
+    mockWsState.hostStatus = {
+      status: 'host_disconnected',
+      activeHostUserId: null,
+      mutationsFrozen: true,
+    };
+    mockWsState.queue = [
+      {
+        queueEntryId: 'qe_1',
+        trackId: 't_1',
+        title: 'Track One',
+        artist: 'Artist One',
+        bpm: 120,
+        camelotKey: '5A',
+        energy: 0.7,
+        voteCount: 2,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    // Banner present
+    expect(html).toContain('Host Disconnected:');
+    expect(html).toContain('Queue mutations and voting are frozen during the host recovery window');
+    expect(html).toContain('🔒 FROZEN');
+    // Button is disabled
+    expect(html).toContain('disabled=""');
+    expect(html).toContain('Queue mutations are currently frozen');
+  });
+
+  it('disables voting when connectionStatus is not connected', () => {
+    mockWsState.connectionStatus = 'connecting';
+    mockWsState.queue = [
+      {
+        queueEntryId: 'qe_1',
+        trackId: 't_1',
+        title: 'Track One',
+        artist: 'Artist One',
+        bpm: 120,
+        camelotKey: '5A',
+        energy: 0.7,
+        voteCount: 2,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    expect(html).toContain('🟡 CONNECTING...');
+    expect(html).toContain('disabled=""');
+    expect(html).toContain('Connecting to realtime session...');
+  });
+
+  it('renders reconnecting status with 15s grace notice', () => {
+    mockWsState.connectionStatus = 'reconnecting';
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    expect(html).toContain('🟠 RECONNECTING (15s GRACE)...');
+  });
+
+  it('renders disconnected status with Reconnect button', () => {
+    mockWsState.connectionStatus = 'disconnected';
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    expect(html).toContain('🔴 DISCONNECTED');
+    expect(html).toContain('Reconnect');
+  });
+
+  it('falls back to REST queue when WebSocket queue is empty and queueVersion is 0', () => {
+    mockWsState.queue = [];
+    mockWsState.queueVersion = 0;
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    // Fallback uses mockLoungeDetail.nextUp
+    expect(html).toContain('Next Up Queue (1)');
+    expect(html).toContain('Neon Odyssey');
+    expect(html).toContain('Hyperion');
+    expect(html).toContain('▲ 4');
+  });
+
+  it('triggers voteTrack when voting button is clicked', () => {
+    mockWsState.queue = [
+      {
+        queueEntryId: 'qe_rt1',
+        trackId: 't_rt_vote',
+        title: 'Voted Track',
+        artist: 'Pulse Sub',
+        bpm: 125,
+        camelotKey: '7A',
+        energy: 0.75,
+        voteCount: 2,
+      },
+    ];
+
+    let capturedElement = null;
+    function TestWrapper() {
+      capturedElement = LoungeWarRoomPage({
+        loungeId: 'lounge_test_888',
+        onBackToLobby: () => {},
+        initialLounge: mockLoungeDetail,
+      });
+      return capturedElement;
+    }
+
+    renderToStaticMarkup(<TestWrapper />);
+    expect(capturedElement).not.toBeNull();
+
+    // Find the Next Up Queue card (second card in grid)
+    const mainDiv = capturedElement;
+    const grid = mainDiv.props.children[4].props.children[1];
+    const queueCard = grid.props.children[1];
+    const itemsList = queueCard.props.children[1];
+    const firstQueueItem = itemsList.props.children[0];
+    const voteBtn = firstQueueItem.props.children[1].props.children[1];
+
+    voteBtn.props.onClick();
+    expect(mockWsState.voteTrack).toHaveBeenCalledWith('t_rt_vote');
+  });
+});

@@ -2,18 +2,35 @@ import React, { useCallback, useEffect, useState } from 'react';
 import httpClient, { resolveAssetUrl } from '../api/httpClient';
 import HostModerationBar from '../components/lounge/HostModerationBar';
 import { useAuth } from '../context/AuthContext';
+import { useLoungeWebSocket } from '../hooks/useLoungeWebSocket';
 
-export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
+export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLounge = null }) {
   const { user } = useAuth();
-  const [lounge, setLounge] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [lounge, setLounge] = useState(initialLounge);
+  const [loading, setLoading] = useState(!initialLounge);
   const [error, setError] = useState(null);
 
+  // Real-time WebSocket connection hook (Module 8.6B — REQ-060, REQ-061, REQ-070)
+  const {
+    connectionStatus,
+    latencyMs,
+    lastError: wsError,
+    nowPlaying: wsNowPlaying,
+    queue: wsQueue,
+    queueVersion,
+    hostStatus,
+    voteTrack,
+    connect: reconnectWebSocket,
+  } = useLoungeWebSocket(loungeId);
+
+  // Initial and manual REST fetch for authoritative room metadata & settings
   const fetchLoungeDetail = useCallback(async () => {
     if (!loungeId) {
       return;
     }
-    setLoading(true);
+    if (!initialLounge) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const detail = await httpClient.get(`/api/v1/lounges/${loungeId}`);
@@ -23,7 +40,7 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
     } finally {
       setLoading(false);
     }
-  }, [loungeId]);
+  }, [loungeId, initialLounge]);
 
   useEffect(() => {
     fetchLoungeDetail();
@@ -48,8 +65,15 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
     );
   }
 
+  // Authoritative real-time state derived from WebSocket with REST fallback
+  const effectiveNowPlaying = wsNowPlaying !== null ? wsNowPlaying : lounge?.nowPlaying;
+  const effectiveQueue = wsQueue.length > 0 || queueVersion > 0 ? wsQueue : lounge?.nextUp || [];
+  const isMutationsFrozen = hostStatus?.mutationsFrozen || hostStatus?.status === 'host_disconnected';
+  const isVotingDisabled = isMutationsFrozen || connectionStatus !== 'connected';
+
   return (
     <div>
+      {/* Top Header Card */}
       <div
         className="card"
         style={{
@@ -62,7 +86,7 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
         }}
       >
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
             <button
               type="button"
               className="btn btn-secondary"
@@ -88,6 +112,62 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
                 🔒 LOCKED
               </span>
             )}
+
+            {/* WebSocket Connection Status Pill */}
+            {connectionStatus === 'connected' && (
+              <span
+                className="pill"
+                style={{ color: '#1ED760', borderColor: 'rgba(30, 215, 96, 0.4)' }}
+                data-testid="connection-status-pill"
+              >
+                🟢 LIVE {latencyMs !== null ? `(${latencyMs}ms)` : ''}
+              </span>
+            )}
+            {connectionStatus === 'connecting' && (
+              <span
+                className="pill"
+                style={{ color: 'var(--accent-amber)' }}
+                data-testid="connection-status-pill"
+              >
+                🟡 CONNECTING...
+              </span>
+            )}
+            {connectionStatus === 'reconnecting' && (
+              <span
+                className="pill"
+                style={{ color: '#f97316' }}
+                data-testid="connection-status-pill"
+              >
+                🟠 RECONNECTING (15s GRACE)...
+              </span>
+            )}
+            {(connectionStatus === 'disconnected' || connectionStatus === 'error') && (
+              <span
+                className="pill"
+                style={{ color: 'var(--accent-danger)' }}
+                data-testid="connection-status-pill"
+              >
+                🔴 DISCONNECTED
+                {reconnectWebSocket && (
+                  <button
+                    type="button"
+                    onClick={reconnectWebSocket}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: '#1ED760',
+                      cursor: 'pointer',
+                      fontSize: '0.75rem',
+                      padding: '0 0.3rem',
+                      textDecoration: 'underline',
+                    }}
+                    data-testid="btn-ws-reconnect"
+                  >
+                    Reconnect
+                  </button>
+                )}
+              </span>
+            )}
           </div>
           <h2 style={{ margin: '0.35rem 0 0.15rem 0' }}>{lounge?.vibeProfile}</h2>
           <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
@@ -106,15 +186,42 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
             type="button"
             className="btn btn-secondary"
             onClick={fetchLoungeDetail}
+            data-testid="btn-refresh-state"
           >
             Refresh State
           </button>
         </div>
       </div>
 
+      {/* Host Disconnected Mutation Frozen Banner (REQ-029) */}
+      {isMutationsFrozen && (
+        <div
+          className="alert-banner"
+          style={{
+            background: 'rgba(245, 158, 11, 0.15)',
+            border: '1px solid var(--accent-amber)',
+            color: '#fcd34d',
+            marginBottom: '1.25rem',
+          }}
+          role="alert"
+          data-testid="host-frozen-banner"
+        >
+          ⚠️ <strong>Host Disconnected:</strong> Queue mutations and voting are frozen during the
+          host recovery window (REQ-029).
+        </div>
+      )}
+
+      {/* REST Error Banner */}
       {error && (
         <div className="alert-banner alert-error" role="alert">
           {error}
+        </div>
+      )}
+
+      {/* WebSocket Error Banner */}
+      {wsError && (
+        <div className="alert-banner alert-error" role="alert">
+          WebSocket: {wsError.message || wsError.code || 'Realtime error'}
         </div>
       )}
 
@@ -133,9 +240,10 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
               gap: '1.25rem',
             }}
           >
-            <div className="card">
+            {/* Card 1: Now Playing Deck */}
+            <div className="card" data-testid="now-playing-deck">
               <h3 style={{ marginTop: 0 }}>Now Playing Deck</h3>
-              {lounge.nowPlaying ? (
+              {effectiveNowPlaying ? (
                 <div>
                   <div
                     style={{
@@ -144,27 +252,30 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
                       fontFamily: 'monospace',
                     }}
                   >
-                    {lounge.nowPlaying.trackId} • {lounge.nowPlaying.durationSeconds}s
+                    {effectiveNowPlaying.trackId} • {effectiveNowPlaying.durationSeconds}s
                   </div>
                   <h4 style={{ margin: '0.2rem 0' }}>
-                    {lounge.nowPlaying.title} — {lounge.nowPlaying.artist}
+                    {effectiveNowPlaying.title} — {effectiveNowPlaying.artist}
                   </h4>
-                  <div style={{ display: 'flex', gap: '0.5rem', margin: '0.6rem 0' }}>
+                  <div style={{ display: 'flex', gap: '0.5rem', margin: '0.6rem 0', flexWrap: 'wrap' }}>
                     <span className="pill" style={{ color: 'var(--accent-emerald)' }}>
-                      {lounge.nowPlaying.bpm} BPM
+                      {effectiveNowPlaying.bpm} BPM
                     </span>
                     <span className="pill" style={{ color: 'var(--accent-cyan)' }}>
-                      Key {lounge.nowPlaying.camelotKey}
+                      Key {effectiveNowPlaying.camelotKey}
                     </span>
-                    <span className="pill">Energy {lounge.nowPlaying.energy}</span>
-                    <span className="pill">Valence {lounge.nowPlaying.valence}</span>
+                    <span className="pill">Energy {effectiveNowPlaying.energy}</span>
+                    <span className="pill">Valence {effectiveNowPlaying.valence}</span>
                   </div>
-                  <audio
-                    controls
-                    preload="none"
-                    src={resolveAssetUrl(lounge.nowPlaying.audioAssetUrl)}
-                    style={{ width: '100%', marginTop: '0.5rem' }}
-                  />
+                  {effectiveNowPlaying.audioAssetUrl && (
+                    <audio
+                      controls
+                      preload="none"
+                      src={resolveAssetUrl(effectiveNowPlaying.audioAssetUrl)}
+                      style={{ width: '100%', marginTop: '0.5rem' }}
+                      data-testid="now-playing-audio"
+                    />
+                  )}
                 </div>
               ) : (
                 <p style={{ color: 'var(--text-secondary)' }}>
@@ -190,6 +301,137 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby }) {
               </div>
             </div>
 
+            {/* Card 2: Next Up Queue (Realtime Queue Updates & Connected Voting) */}
+            <div className="card" data-testid="next-up-queue-card">
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '0.85rem',
+                  flexWrap: 'wrap',
+                  gap: '0.5rem',
+                }}
+              >
+                <h3 style={{ margin: 0 }}>
+                  Next Up Queue ({effectiveQueue.length})
+                </h3>
+                <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
+                  {isMutationsFrozen && (
+                    <span
+                      className="pill"
+                      style={{
+                        color: 'var(--accent-amber)',
+                        borderColor: 'rgba(245, 158, 11, 0.4)',
+                      }}
+                      data-testid="queue-frozen-pill"
+                    >
+                      🔒 FROZEN
+                    </span>
+                  )}
+                  <span className="pill" style={{ fontSize: '0.75rem' }} data-testid="queue-version-pill">
+                    v{queueVersion}
+                  </span>
+                </div>
+              </div>
+
+              {effectiveQueue.length === 0 ? (
+                <p style={{ color: 'var(--text-secondary)' }} data-testid="queue-empty-msg">
+                  No tracks currently in Next Up queue.
+                </p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }} data-testid="queue-items-list">
+                  {effectiveQueue.map((track, idx) => {
+                    const trackId = track.trackId || track.queueEntryId;
+                    return (
+                      <div
+                        key={track.queueEntryId || trackId}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '0.6rem 0.85rem',
+                          borderRadius: '8px',
+                          background: 'var(--bg-secondary)',
+                          border: '1px solid var(--border-subtle)',
+                          gap: '0.5rem',
+                        }}
+                        data-testid={`queue-item-${trackId}`}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                            <span
+                              style={{
+                                fontFamily: 'monospace',
+                                fontSize: '0.8rem',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              #{idx + 1}
+                            </span>
+                            <strong
+                              style={{
+                                fontSize: '0.88rem',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {track.title}
+                            </strong>
+                          </div>
+                          <div
+                            style={{
+                              fontSize: '0.78rem',
+                              color: 'var(--text-secondary)',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {track.artist} • {track.bpm} BPM • Key {track.camelotKey} • Energy {track.energy}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                          <span
+                            className="pill"
+                            style={{
+                              fontFamily: 'monospace',
+                              fontWeight: 700,
+                              color: track.voteCount > 0 ? 'var(--accent-emerald)' : 'var(--text-secondary)',
+                            }}
+                            data-testid={`vote-count-${trackId}`}
+                          >
+                            ▲ {track.voteCount ?? 0}
+                          </span>
+
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={isVotingDisabled}
+                            onClick={() => voteTrack && voteTrack(track.trackId)}
+                            style={{ padding: '0.3rem 0.65rem', fontSize: '0.8rem' }}
+                            title={
+                              isMutationsFrozen
+                                ? 'Queue mutations are currently frozen'
+                                : connectionStatus !== 'connected'
+                                ? 'Connecting to realtime session...'
+                                : 'Vote for track'
+                            }
+                            data-testid={`btn-vote-${trackId}`}
+                          >
+                            ▲ Vote
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Card 3: Room Participants (Existing REST Presence) */}
             <div className="card">
               <h3 style={{ marginTop: 0 }}>
                 Room Participants ({lounge.participants?.length || 0})
