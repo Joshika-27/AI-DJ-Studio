@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import httpClient, { resolveAssetUrl } from '../api/httpClient';
+import RagQaDrawer from '../components/aidj/RagQaDrawer';
 import TransitionBanterFeed from '../components/aidj/TransitionBanterFeed';
 import HostModerationBar from '../components/lounge/HostModerationBar';
 import { useAuth } from '../context/AuthContext';
@@ -73,12 +74,14 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
   const isMutationsFrozen = hostStatus?.mutationsFrozen || hostStatus?.status === 'host_disconnected';
   const isVotingDisabled = isMutationsFrozen || connectionStatus !== 'connected';
 
-  // Lightweight track lookup map for enriching AI DJ banter relatedTrackId badges
+  // Lightweight track lookup map and ordered track list (preferring live WS state)
   const trackLookup = {};
-  [lounge?.nowPlaying, effectiveNowPlaying, ...(lounge?.nextUp || []), ...effectiveQueue].forEach(
+  const availableTracks = [];
+  [effectiveNowPlaying, ...effectiveQueue, lounge?.nowPlaying, ...(lounge?.nextUp || [])].forEach(
     (track) => {
       if (track && track.trackId && !trackLookup[track.trackId]) {
         trackLookup[track.trackId] = track;
+        availableTracks.push(track);
       }
     }
   );
@@ -501,6 +504,15 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
               </div>
             </div>
           </div>
+
+          {/* AI DJ RAG Q&A Drawer (Module 10 Frontend Slice B) */}
+          <RagQaDrawer
+            loungeId={lounge.loungeId || loungeId}
+            currentTrackId={effectiveNowPlaying?.trackId || null}
+            availableTracks={availableTracks}
+            trackLookup={trackLookup}
+            loungeStatus={lounge.status}
+          />
         </>
       )}
     </div>

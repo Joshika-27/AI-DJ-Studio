@@ -390,4 +390,28 @@ describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B 
     expect(html).toContain('Harmonic transition locked on Starlight Anthem.');
     expect(html).toContain('♪ Starlight Anthem — Celestial Sound');
   });
+
+  it('integrates RagQaDrawer inside War Room with active and queued track options and ended-lounge handling', () => {
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    expect(html).toContain('Ask the AI DJ (RAG Q&amp;A)');
+    expect(html).toContain('Now Playing: Starlight Anthem — Celestial Sound');
+    expect(html).toContain('Next Up: Neon Odyssey — Hyperion');
+    expect(html).toContain('Where is this sample from?');
+
+    const endedHtml = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={{ ...mockLoungeDetail, status: 'ended' }}
+      />
+    );
+    expect(endedHtml).toContain('This lounge has ended — AI DJ Q&amp;A is closed.');
+  });
 });
