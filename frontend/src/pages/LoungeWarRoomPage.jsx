@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import httpClient, { resolveAssetUrl } from '../api/httpClient';
+import TransitionBanterFeed from '../components/aidj/TransitionBanterFeed';
 import HostModerationBar from '../components/lounge/HostModerationBar';
 import { useAuth } from '../context/AuthContext';
 import { useLoungeWebSocket } from '../hooks/useLoungeWebSocket';
@@ -18,6 +19,7 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
     nowPlaying: wsNowPlaying,
     queue: wsQueue,
     queueVersion,
+    aiAnnouncements = [],
     hostStatus,
     voteTrack,
     connect: reconnectWebSocket,
@@ -70,6 +72,16 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
   const effectiveQueue = wsQueue.length > 0 || queueVersion > 0 ? wsQueue : lounge?.nextUp || [];
   const isMutationsFrozen = hostStatus?.mutationsFrozen || hostStatus?.status === 'host_disconnected';
   const isVotingDisabled = isMutationsFrozen || connectionStatus !== 'connected';
+
+  // Lightweight track lookup map for enriching AI DJ banter relatedTrackId badges
+  const trackLookup = {};
+  [lounge?.nowPlaying, effectiveNowPlaying, ...(lounge?.nextUp || []), ...effectiveQueue].forEach(
+    (track) => {
+      if (track && track.trackId && !trackLookup[track.trackId]) {
+        trackLookup[track.trackId] = track;
+      }
+    }
+  );
 
   return (
     <div>
@@ -431,7 +443,17 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
               )}
             </div>
 
-            {/* Card 3: Room Participants (Existing REST Presence) */}
+            {/* Card 3: AI DJ Transition Banter Feed (Module 10 Frontend Slice A) */}
+            <TransitionBanterFeed
+              announcements={aiAnnouncements}
+              connectionStatus={connectionStatus}
+              loading={loading}
+              aiVerbosity={lounge.settings?.aiVerbosity}
+              trackLookup={trackLookup}
+              onReconnect={reconnectWebSocket}
+            />
+
+            {/* Card 4: Room Participants (Existing REST Presence) */}
             <div className="card">
               <h3 style={{ marginTop: 0 }}>
                 Room Participants ({lounge.participants?.length || 0})

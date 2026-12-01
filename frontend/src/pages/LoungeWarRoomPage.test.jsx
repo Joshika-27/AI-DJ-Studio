@@ -94,6 +94,7 @@ describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B 
       nowPlaying: null, // falls back to REST lounge.nowPlaying
       queue: [],
       queueVersion: 1,
+      aiAnnouncements: [],
       hostStatus: {
         status: 'connected',
         activeHostUserId: 'u_101',
@@ -335,5 +336,58 @@ describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B 
 
     voteBtn.props.onClick();
     expect(mockWsState.voteTrack).toHaveBeenCalledWith('t_rt_vote');
+  });
+
+  it('integrates TransitionBanterFeed with live aiAnnouncements from the single WebSocket hook', () => {
+    mockWsState.aiAnnouncements = [
+      {
+        id: 'ai_warroom_1',
+        text: "Keeping the energy up — sliding into 'Neon Odyssey' with zero brakes.",
+        relatedTrackId: 't_2002',
+        sourceEvents: ['evt_5542'],
+        ts: Date.UTC(2026, 8, 18, 12, 30, 0),
+        createdAt: '2026-09-18T12:30:00Z',
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    expect(html).toContain('AI DJ Banter Feed (1)');
+    expect(html).toContain('Keeping the energy up — sliding into &#x27;Neon Odyssey&#x27; with zero brakes.');
+    expect(html).toContain('♪ Neon Odyssey — Hyperion');
+    expect(html).toContain('evt_5542');
+    expect(html).toContain('12:30:00 UTC');
+    expect(html).toContain('Verbosity: normal');
+  });
+
+  it('shows interruption notice and retains banter inside War Room when reconnecting', () => {
+    mockWsState.connectionStatus = 'reconnecting';
+    mockWsState.aiAnnouncements = [
+      {
+        id: 'ai_warroom_2',
+        text: 'Harmonic transition locked on Starlight Anthem.',
+        relatedTrackId: 't_2001',
+        sourceEvents: ['evt_5541'],
+        ts: Date.UTC(2026, 8, 18, 12, 35, 0),
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    expect(html).toContain('Connection interrupted — reconnecting to live AI DJ announcements');
+    expect(html).toContain('Harmonic transition locked on Starlight Anthem.');
+    expect(html).toContain('♪ Starlight Anthem — Celestial Sound');
   });
 });

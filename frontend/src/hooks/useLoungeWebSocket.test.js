@@ -862,4 +862,102 @@ describe('useLoungeWebSocket (Module 8.6A)', () => {
       expect(typeof parsed.payload.clientSentAt).toBe('number');
     });
   });
+
+  describe('AI DJ Announcements (lounge.ai.dj_announcement — Module 10 Slice A)', () => {
+    it('appends normalized AI DJ announcements, deduplicates repeats, and ignores blank text', () => {
+      const harness = createHookHarness((id) =>
+        useLoungeWebSocket(id, {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_ai',
+        })
+      );
+      harness.render('lounge_ai');
+      const ws = MockWebSocket.instances[0];
+      ws.simulateOpen();
+
+      // Valid announcement
+      ws.simulateMessage({
+        event: 'lounge.ai.dj_announcement',
+        loungeId: 'lounge_ai',
+        payload: {
+          text: "Keeping the energy up — stepping into 'Solar Flare'.",
+          relatedTrackId: 't_2003',
+          sourceEvents: ['evt_5543'],
+        },
+        ts: 1700000000100,
+      });
+
+      expect(harness.result.aiAnnouncements).toHaveLength(1);
+      expect(harness.result.aiAnnouncements[0]).toMatchObject({
+        text: "Keeping the energy up — stepping into 'Solar Flare'.",
+        relatedTrackId: 't_2003',
+        sourceEvents: ['evt_5543'],
+        ts: 1700000000100,
+      });
+
+      // Exact duplicate ignored
+      ws.simulateMessage({
+        event: 'lounge.ai.dj_announcement',
+        loungeId: 'lounge_ai',
+        payload: {
+          text: "Keeping the energy up — stepping into 'Solar Flare'.",
+          relatedTrackId: 't_2003',
+          sourceEvents: ['evt_5543'],
+        },
+        ts: 1700000000100,
+      });
+      expect(harness.result.aiAnnouncements).toHaveLength(1);
+
+      // Blank/whitespace announcement ignored
+      ws.simulateMessage({
+        event: 'lounge.ai.dj_announcement',
+        loungeId: 'lounge_ai',
+        payload: { text: '   ', relatedTrackId: 't_2003', sourceEvents: [] },
+        ts: 1700000000200,
+      });
+      expect(harness.result.aiAnnouncements).toHaveLength(1);
+
+      // Second distinct announcement appended
+      ws.simulateMessage({
+        event: 'lounge.ai.dj_announcement',
+        loungeId: 'lounge_ai',
+        payload: {
+          text: "Locking in 8B on 'Velvet Pulse'.",
+          relatedTrackId: 't_2004',
+          sourceEvents: ['evt_5545'],
+        },
+        ts: 1700000005000,
+      });
+      expect(harness.result.aiAnnouncements).toHaveLength(2);
+      expect(harness.result.aiAnnouncements[1].relatedTrackId).toBe('t_2004');
+      harness.unmount();
+    });
+
+    it('clears aiAnnouncements when loungeId changes to prevent cross-lounge leakage', () => {
+      const harness = createHookHarness((id) =>
+        useLoungeWebSocket(id, {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_ai',
+        })
+      );
+      harness.render('lounge_one');
+      const ws1 = MockWebSocket.instances[0];
+      ws1.simulateOpen();
+      ws1.simulateMessage({
+        event: 'lounge.ai.dj_announcement',
+        loungeId: 'lounge_one',
+        payload: {
+          text: 'Lounge One banter',
+          relatedTrackId: 't_2001',
+          sourceEvents: ['evt_5541'],
+        },
+        ts: 1700000000999,
+      });
+      expect(harness.result.aiAnnouncements).toHaveLength(1);
+
+      harness.render('lounge_two');
+      expect(harness.result.aiAnnouncements).toEqual([]);
+      harness.unmount();
+    });
+  });
 });

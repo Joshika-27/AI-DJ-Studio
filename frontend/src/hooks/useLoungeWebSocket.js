@@ -13,6 +13,7 @@
  *     - lounge.chat.typing (user typing indicators with auto-expiry)
  *     - lounge.chat.reaction (message emoji reactions)
  *     - lounge.host.status (host disconnect, mutation freeze, Co-DJ promotion)
+ *     - lounge.ai.dj_announcement (AI DJ transition banter & grounded callouts)
  *     - lounge.sync.pong (client-server clock and roundtrip latency calculation)
  *     - lounge.error (structured domain/permission error notifications)
  * - Outbound action methods:
@@ -31,6 +32,7 @@ const RECONNECT_MAX_DELAY_MS = 4000;
 const RECONNECT_GRACE_WINDOW_MS = 15000;
 const PING_INTERVAL_MS = 10000;
 const TYPING_TIMEOUT_MS = 4000;
+const MAX_AI_ANNOUNCEMENTS = 50;
 
 export const TERMINAL_CLOSE_CODES = new Set([
   4001, // Unauthorized / Expired token
@@ -98,6 +100,7 @@ export function useLoungeWebSocket(loungeId, options = {}) {
   const [queueVersion, setQueueVersion] = useState(0);
   const [participants, setParticipants] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
+  const [aiAnnouncements, setAiAnnouncements] = useState([]);
   const [typingUsers, setTypingUsers] = useState([]);
   const [soundclash, setSoundclash] = useState({
     active: false,
@@ -272,6 +275,32 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             }));
             setChatMessages(formatted);
           }
+          if (Array.isArray(payload.aiAnnouncements)) {
+            const normalizedAnnouncements = payload.aiAnnouncements
+              .filter((a) => a && typeof a.text === 'string' && a.text.trim())
+              .map((a, idx) => {
+                const ts =
+                  typeof a.ts === 'number' && Number.isFinite(a.ts)
+                    ? a.ts
+                    : a.createdAt
+                    ? Date.parse(a.createdAt) || Date.now()
+                    : Date.now();
+                const text = a.text.trim();
+                const relatedTrackId = a.relatedTrackId || null;
+                return {
+                  id: a.id || a.announcementId || `ai_${ts}_${relatedTrackId || 'track'}_${idx}`,
+                  text,
+                  relatedTrackId,
+                  sourceEvents: Array.isArray(a.sourceEvents)
+                    ? a.sourceEvents.filter((e) => typeof e === 'string' && e.trim())
+                    : [],
+                  ts,
+                  createdAt: a.createdAt || new Date(ts).toISOString(),
+                };
+              })
+              .slice(-MAX_AI_ANNOUNCEMENTS);
+            setAiAnnouncements(normalizedAnnouncements);
+          }
           if (payload.soundclash) {
             setSoundclash(payload.soundclash);
           }
@@ -405,6 +434,45 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             status: status || 'connected',
             activeHostUserId: activeHostUserId || null,
             mutationsFrozen: Boolean(mutationsFrozen),
+          });
+          break;
+        }
+
+        case 'lounge.ai.dj_announcement': {
+          const text = typeof payload.text === 'string' ? payload.text.trim() : '';
+          if (!text) {
+            break;
+          }
+          const relatedTrackId = payload.relatedTrackId || null;
+          const sourceEvents = Array.isArray(payload.sourceEvents)
+            ? payload.sourceEvents.filter((e) => typeof e === 'string' && e.trim())
+            : [];
+          const ts =
+            typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+              ? parsed.ts
+              : Date.now();
+          const announcementId =
+            payload.announcementId ||
+            payload.id ||
+            `ai_${ts}_${relatedTrackId || 'track'}_${text.slice(0, 32)}`;
+
+          const entry = {
+            id: announcementId,
+            text,
+            relatedTrackId,
+            sourceEvents,
+            ts,
+            createdAt: new Date(ts).toISOString(),
+          };
+
+          setAiAnnouncements((prev) => {
+            if (prev.some((item) => item.id === entry.id)) {
+              return prev;
+            }
+            const next = [...prev, entry];
+            return next.length > MAX_AI_ANNOUNCEMENTS
+              ? next.slice(-MAX_AI_ANNOUNCEMENTS)
+              : next;
           });
           break;
         }
@@ -573,6 +641,11 @@ export function useLoungeWebSocket(loungeId, options = {}) {
     setConnectionStatus('disconnected');
   }, []);
 
+  // Reset lounge-scoped AI announcements when switching lounges
+  useEffect(() => {
+    setAiAnnouncements([]);
+  }, [loungeId]);
+
   // Initialize connection on mount or loungeId change
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -609,6 +682,7 @@ export function useLoungeWebSocket(loungeId, options = {}) {
     queueVersion,
     participants,
     chatMessages,
+    aiAnnouncements,
     typingUsers,
     soundclash,
     sentiment,
