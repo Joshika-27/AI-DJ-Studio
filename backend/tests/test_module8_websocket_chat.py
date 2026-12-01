@@ -39,6 +39,7 @@ from app.schemas.websocket import (
 )
 from app.seeds.seed_data import seed_database
 from app.services.room_state_manager import room_state_manager
+from app.services.sentiment_engine import sentiment_engine
 from app.websocket.connection_manager import connection_manager
 
 TEST_ACCESS_SECRET = "module8_test_access_secret_key_at_least_32_bytes_long_001"
@@ -67,9 +68,11 @@ async def ws_db_engine() -> AsyncEngine:
 def clean_state():
     room_state_manager.clear_cache_for_testing()
     connection_manager.clear_for_testing()
+    sentiment_engine.clear_for_testing()
     yield
     room_state_manager.clear_cache_for_testing()
     connection_manager.clear_for_testing()
+    sentiment_engine.clear_for_testing()
 
 
 @pytest.fixture
@@ -205,6 +208,13 @@ def test_1_successful_chat_message_persistence_and_broadcast(client: TestClient,
             listener_payload = LoungeChatBroadcastPayload(**listener_broadcast["payload"])
             assert listener_payload.messageId == payload.messageId
             assert listener_payload.body == payload.body
+            assert payload.sentimentBucket == "positive"
+
+            # Module 11: chat message triggers paired lounge.sentiment.score broadcast
+            listener_sentiment = ws_listener.receive_json()
+            host_sentiment = ws_host.receive_json()
+            assert listener_sentiment["event"] == "lounge.sentiment.score"
+            assert host_sentiment["event"] == "lounge.sentiment.score"
 
             # Verify exactly-once broadcast
             _assert_exactly_one_broadcast(ws_host, lounge_id, probe_ts=1001)
@@ -319,6 +329,8 @@ def test_4_lounge_membership_and_authorization_checks(client: TestClient):
         unmuted_msg = ws.receive_json()
         assert unmuted_msg["event"] == "lounge.chat.message"
         assert unmuted_msg["payload"]["body"] == "I can speak again!"
+        sentiment_evt = ws.receive_json()
+        assert sentiment_evt["event"] == "lounge.sentiment.score"
 
         # 3. Host kicks listener via moderation
         kick_res = client.post(
@@ -477,6 +489,7 @@ def test_6_security_and_xss_content_handling(client: TestClient):
         assert msg_sanitized["payload"]["body"] == "This beat is crazy! Keep it up!"
         assert "<script>" not in msg_sanitized["payload"]["body"]
         assert "</script>" not in msg_sanitized["payload"]["body"]
+        assert ws.receive_json()["event"] == "lounge.sentiment.score"
 
         # 4. HTML tags stripped
         ws.send_json({
@@ -490,6 +503,7 @@ def test_6_security_and_xss_content_handling(client: TestClient):
         assert msg_html["payload"]["body"] == "Vibe check"
         assert "<" not in msg_html["payload"]["body"]
         assert ">" not in msg_html["payload"]["body"]
+        assert ws.receive_json()["event"] == "lounge.sentiment.score"
 
 
 def test_7_persistence_failure_suppresses_broadcast(client: TestClient):
@@ -548,6 +562,7 @@ def test_8_connection_stability_after_recoverable_errors(client: TestClient):
         chat_msg = ws.receive_json()
         assert chat_msg["event"] == "lounge.chat.message"
         assert chat_msg["payload"]["body"] == "Healthy connection restored!"
+        assert ws.receive_json()["event"] == "lounge.sentiment.score"
 
         # Ping/pong probe confirms connection remains healthy
         _assert_exactly_one_broadcast(ws, lounge_id, probe_ts=8001)
@@ -572,6 +587,8 @@ def test_9_duplicate_broadcast_protection(client: TestClient):
 
         broadcast = ws.receive_json()
         assert broadcast["event"] == "lounge.chat.message"
+        sentiment_evt = ws.receive_json()
+        assert sentiment_evt["event"] == "lounge.sentiment.score"
 
         # Immediate ping probe pops pong if and only if strictly no duplicate was queued
         _assert_exactly_one_broadcast(ws, lounge_id, probe_ts=9001)
@@ -595,5 +612,7 @@ def test_10_alias_event_lounge_chat_send(client: TestClient):
         broadcast = ws.receive_json()
         assert broadcast["event"] == "lounge.chat.message"
         assert broadcast["payload"]["body"] == "Using alias event lounge.chat.send"
+        sentiment_evt = ws.receive_json()
+        assert sentiment_evt["event"] == "lounge.sentiment.score"
 
         _assert_exactly_one_broadcast(ws, lounge_id, probe_ts=10001)

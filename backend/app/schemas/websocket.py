@@ -70,6 +70,12 @@ class SentimentSnapshotSchema(BaseModel):
     sampleSize: int = 0
 
 
+class LoungeSentimentScorePayload(SentimentSnapshotSchema):
+    """Payload for server-to-room lounge.sentiment.score broadcasts (Module 11 — PRD Sec 7.3.4, REQ-064)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class LoungeStateSnapshotPayload(BaseModel):
     """Immediate mid-session snapshot payload delivered within < 2s of connecting (REQ-028)."""
 

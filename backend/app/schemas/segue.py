@@ -43,8 +43,8 @@ class SegueRequestSchema(BaseModel):
         description="Candidate track IDs to evaluate (defaults to Next Up queue if omitted)",
     )
     currentSentimentScore: Optional[float] = Field(
-        default=0.5,
-        description="Current rolling room sentiment score between 0.0 and 1.0",
+        default=None,
+        description="Optional explicit rolling room sentiment score in [0.0, 1.0] (defaults to live lounge sentiment when omitted)",
     )
     recentTrackIds: Optional[List[str]] = Field(
         default=None,
@@ -60,9 +60,9 @@ class SegueRequestSchema(BaseModel):
 
     @field_validator("currentSentimentScore")
     @classmethod
-    def validate_sentiment_score(cls, value: Optional[float]) -> float:
+    def validate_sentiment_score(cls, value: Optional[float]) -> Optional[float]:
         if value is None:
-            return 0.5
+            return None
         fval = float(value)
         if fval < 0.0 or fval > 1.0:
             raise ValueError("currentSentimentScore must be between 0.0 and 1.0.")

@@ -40,6 +40,7 @@ from app.schemas.websocket import (
 )
 from app.seeds.seed_data import seed_database
 from app.services.room_state_manager import room_state_manager
+from app.services.sentiment_engine import sentiment_engine
 from app.websocket.connection_manager import connection_manager
 
 TEST_ACCESS_SECRET = "module8_test_access_secret_key_at_least_32_bytes_long_001"
@@ -68,9 +69,11 @@ async def ws_db_engine() -> AsyncEngine:
 def clean_state():
     room_state_manager.clear_cache_for_testing()
     connection_manager.clear_for_testing()
+    sentiment_engine.clear_for_testing()
     yield
     room_state_manager.clear_cache_for_testing()
     connection_manager.clear_for_testing()
+    sentiment_engine.clear_for_testing()
 
 
 @pytest.fixture
@@ -188,6 +191,8 @@ def test_1_reaction_add_broadcast(client: TestClient):
             msg_host = ws_host.receive_json()
             msg_listener = ws_listener.receive_json()
             assert msg_host["event"] == "lounge.chat.message"
+            assert ws_host.receive_json()["event"] == "lounge.sentiment.score"
+            assert ws_listener.receive_json()["event"] == "lounge.sentiment.score"
             message_id = msg_host["payload"]["messageId"]
 
             # Listener reacts with fire emoji
@@ -249,6 +254,8 @@ def test_2_reaction_remove_broadcast(client: TestClient):
             })
             msg = ws_host.receive_json()
             _ = ws_listener.receive_json()
+            assert ws_host.receive_json()["event"] == "lounge.sentiment.score"
+            assert ws_listener.receive_json()["event"] == "lounge.sentiment.score"
             message_id = msg["payload"]["messageId"]
 
             # 1. Add reaction ❤️
@@ -311,6 +318,8 @@ def test_3_reaction_toggle_behavior(client: TestClient):
             })
             msg = ws_host.receive_json()
             _ = ws_listener.receive_json()
+            assert ws_host.receive_json()["event"] == "lounge.sentiment.score"
+            assert ws_listener.receive_json()["event"] == "lounge.sentiment.score"
             message_id = msg["payload"]["messageId"]
 
             # Toggle 1 -> adds reaction
@@ -450,6 +459,7 @@ def test_6_target_message_validation(client: TestClient):
             "ts": 600002,
         })
         msg_a = ws_a.receive_json()
+        assert ws_a.receive_json()["event"] == "lounge.sentiment.score"
         message_id_a = msg_a["payload"]["messageId"]
 
         # 6b: Client connects to Lounge B and tries to react to Lounge A's message
@@ -486,6 +496,7 @@ def test_7_membership_and_authorization_checks(client: TestClient):
             "ts": 700001,
         })
         msg = ws_host.receive_json()
+        assert ws_host.receive_json()["event"] == "lounge.sentiment.score"
         message_id = msg["payload"]["messageId"]
 
         with client.websocket_connect(f"/ws/lounges/{lounge_id}?token={listener_token}") as ws_listener:
@@ -561,6 +572,7 @@ def test_7_membership_and_authorization_checks(client: TestClient):
             "ts": 700005,
         })
         msg_end = ws2.receive_json()
+        assert ws2.receive_json()["event"] == "lounge.sentiment.score"
         end_msg_id = msg_end["payload"]["messageId"]
 
         client.post(
@@ -699,6 +711,7 @@ def test_9_zero_database_persistence(client: TestClient, ws_db_engine: AsyncEngi
             "ts": 900001,
         })
         msg = ws.receive_json()
+        assert ws.receive_json()["event"] == "lounge.sentiment.score"
         message_id = msg["payload"]["messageId"]
 
         # Capture row counts after message creation
@@ -757,6 +770,8 @@ def test_10_recoverable_errors_deduplication_and_alias(client: TestClient):
             })
             msg = ws_host.receive_json()
             _ = ws_listener.receive_json()
+            assert ws_host.receive_json()["event"] == "lounge.sentiment.score"
+            assert ws_listener.receive_json()["event"] == "lounge.sentiment.score"
             message_id = msg["payload"]["messageId"]
 
             # 1. Recoverable error: send invalid reaction

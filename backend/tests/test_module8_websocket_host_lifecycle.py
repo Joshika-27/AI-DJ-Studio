@@ -41,6 +41,7 @@ from app.schemas.websocket import (
 )
 from app.seeds.seed_data import seed_database
 from app.services.room_state_manager import room_state_manager
+from app.services.sentiment_engine import sentiment_engine
 from app.websocket.connection_manager import connection_manager
 
 TEST_ACCESS_SECRET = "module8_test_access_secret_key_at_least_32_bytes_long_001"
@@ -69,9 +70,11 @@ async def ws_db_engine() -> AsyncEngine:
 def clean_state():
     room_state_manager.clear_cache_for_testing()
     connection_manager.clear_for_testing()
+    sentiment_engine.clear_for_testing()
     yield
     room_state_manager.clear_cache_for_testing()
     connection_manager.clear_for_testing()
+    sentiment_engine.clear_for_testing()
 
 
 @pytest.fixture
@@ -573,6 +576,9 @@ def test_12_chat_and_reactions_permitted_during_freeze(client: TestClient):
                 msg = ws_host.receive_json()
                 _ = ws_l1.receive_json()
                 _ = ws_l2.receive_json()
+                assert ws_host.receive_json()["event"] == "lounge.sentiment.score"
+                assert ws_l1.receive_json()["event"] == "lounge.sentiment.score"
+                assert ws_l2.receive_json()["event"] == "lounge.sentiment.score"
                 message_id = msg["payload"]["messageId"]
 
             # Host disconnected -> frozen
@@ -601,6 +607,8 @@ def test_12_chat_and_reactions_permitted_during_freeze(client: TestClient):
             _ = ws_l1.receive_json()
             chat_broadcast = ws_l2.receive_json()
             assert chat_broadcast["event"] == "lounge.chat.message"
+            assert ws_l1.receive_json()["event"] == "lounge.sentiment.score"
+            assert ws_l2.receive_json()["event"] == "lounge.sentiment.score"
 
             # 3. Emoji reactions still work
             ws_l1.send_json({

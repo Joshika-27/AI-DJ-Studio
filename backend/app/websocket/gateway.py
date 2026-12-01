@@ -41,6 +41,7 @@ from app.services.lounge_service import (
     vote_track_in_lounge_queue,
 )
 from app.services.room_state_manager import room_state_manager
+from app.services.sentiment_engine import sentiment_engine
 from app.websocket.batch_persistence import batch_persistence
 from app.websocket.connection_manager import connection_manager
 
@@ -230,11 +231,7 @@ async def websocket_lounge_endpoint(websocket: WebSocket, loungeId: str) -> None
             "votes": {},
             "closesAt": None,
         }
-        sentiment_data = {
-            "rollingScore": 0.5,
-            "windowSeconds": 60,
-            "sampleSize": 0,
-        }
+        sentiment_data = sentiment_engine.get_room_sentiment(lounge.id).to_ws_payload()
         participants_data = [p.model_dump() for p in membership["participants"]]
         if not any(p.get("userId") == user_id for p in participants_data):
             participants_data.append(

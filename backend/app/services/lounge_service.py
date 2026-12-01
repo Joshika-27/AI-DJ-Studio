@@ -7,6 +7,7 @@ import secrets
 import time
 from typing import Any, Dict, List, Optional
 import uuid
+from weakref import WeakKeyDictionary
 
 from fastapi import status
 from sqlalchemy import select
@@ -60,6 +61,7 @@ from app.schemas.segue import (
 from app.services.acoustic_matcher import generate_transition_script, select_best_segue
 from app.services.rag_generator import rag_storyteller
 from app.services.room_state_manager import RoomState, room_state_manager
+from app.services.sentiment_engine import SentimentWindowSnapshot, sentiment_engine
 from app.websocket.batch_persistence import batch_persistence
 from app.websocket.connection_manager import connection_manager
 
@@ -71,6 +73,10 @@ VALID_LOUNGE_STATUSES = frozenset({"scheduled", "live", "ended"})
 
 # Per-lounge asyncio locks keyed by lounge_id (REQ-076 multi-room concurrency)
 _LOUNGE_LOCKS: Dict[str, asyncio.Lock] = {}
+# Event-loop-scoped per-lounge locks serializing chat sentiment preview/persist/record/broadcast
+_CHAT_SENTIMENT_LOCKS: "WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    WeakKeyDictionary()
+)
 _LAST_MONOTONIC_TS_MS: int = 0
 
 
@@ -79,6 +85,20 @@ def _get_lounge_lock(lounge_id: str) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         _LOUNGE_LOCKS[lounge_id] = lock
+    return lock
+
+
+def _get_chat_sentiment_lock(lounge_id: str) -> asyncio.Lock:
+    """Return a per-lounge asyncio.Lock bound to the active running event loop."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _CHAT_SENTIMENT_LOCKS.get(loop)
+    if loop_locks is None:
+        loop_locks = {}
+        _CHAT_SENTIMENT_LOCKS[loop] = loop_locks
+    lock = loop_locks.get(lounge_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[lounge_id] = lock
     return lock
 
 
@@ -585,7 +605,7 @@ async def get_lounge_detail(
             "votes": {},
             "closesAt": None,
         },
-        sentimentScore=0.5,
+        sentimentScore=sentiment_engine.get_room_sentiment(lounge.id).rolling_score,
         participants=participants,
         participantCount=len(participants),
         peakParticipants=lounge.peak_participants,
@@ -733,7 +753,7 @@ async def join_lounge_by_invite_code(
                 "votes": {},
                 "closesAt": None,
             },
-            sentimentScore=0.5,
+            sentimentScore=sentiment_engine.get_room_sentiment(updated_lounge.id).rolling_score,
             participants=participants,
             settings=_build_settings_schema(updated_lounge),
             moderationState=updated_membership["moderationState"],
@@ -847,6 +867,7 @@ async def end_lounge(
             await batch_persistence.flush_lounge(lounge.id)
             room_state_manager.clear_room_state(lounge.id)
             connection_manager.clear_lounge(lounge.id)
+            sentiment_engine.clear_lounge(lounge.id)
 
         created_dt = lounge.created_at
         ended_dt = lounge.ended_at or utc_now()
@@ -1340,6 +1361,31 @@ async def broadcast_chat_message(
         )
 
 
+async def broadcast_sentiment_score(
+    lounge_id: str,
+    snapshot: SentimentWindowSnapshot,
+) -> None:
+    """Broadcast updated rolling-window room sentiment score to all connected lounge clients (Module 11 — REQ-041, REQ-064).
+
+    Guarantees:
+    - Uses canonical WebSocket envelope {event, loungeId, payload, ts}.
+    - Payload matches PRD Section 7.3.4: {rollingScore, windowSeconds, sampleSize}.
+    - Broadcast errors are caught and logged so they never fail committed mutations.
+    """
+    try:
+        envelope = make_ws_envelope(
+            event="lounge.sentiment.score",
+            lounge_id=lounge_id,
+            payload=snapshot.to_ws_payload(),
+        )
+        await connection_manager.broadcast(lounge_id, envelope)
+    except Exception as exc:
+        logger.warning(
+            f"Failed to broadcast sentiment score for lounge '{lounge_id}': {exc}",
+            extra={"loungeId": lounge_id, "error": str(exc)},
+        )
+
+
 async def send_lounge_chat_message(
     db: AsyncSession,
     lounge_id: str,
@@ -1347,69 +1393,133 @@ async def send_lounge_chat_message(
     payload: LoungeChatMessagePayload,
     use_batch_persistence: bool = False,
 ) -> ChatMessage:
-    """Validate membership, persist ChatMessage with row-level safety, and broadcast (REQ-023, REQ-063)."""
-    lounge = await _load_lounge_with_relations(db, lounge_id)
-    if lounge.status == "ended":
-        raise AppException(
-            message="Cannot send chat messages to an ended DJ Lounge.",
-            status_code=status.HTTP_400_BAD_REQUEST,
-            code="LOUNGE_ENDED",
-        )
+    """Validate membership, score sentiment, persist ChatMessage + sentimentTick, and broadcast (REQ-008, REQ-023, REQ-035, REQ-041, REQ-063, REQ-064)."""
+    # Classify chat text & emojis (pure CPU, no shared state)
+    classification = sentiment_engine.classify(payload.body)
+    display_name = current_user.display_name or f"User {current_user.id}"
 
-    membership = await assert_lounge_participant(db, lounge, current_user)
-
-    # Check if participant is muted
-    if current_user.id in membership.get("mutedUserIds", set()):
-        is_host = (current_user.id == lounge.host_user_id)
-        is_admin = (current_user.role == "admin")
-        if not is_host and not is_admin:
+    # Serialize per lounge across validation -> preview -> persist -> rolling-window update -> paired WS broadcast
+    # so concurrent chat messages never produce stale/divergent sentimentTick rows or interleaved frames.
+    async with _get_chat_sentiment_lock(lounge_id):
+        lounge = await _load_lounge_with_relations(db, lounge_id)
+        if lounge.status == "ended":
             raise AppException(
-                message="You have been muted by the Host and cannot send chat messages.",
-                status_code=status.HTTP_403_FORBIDDEN,
-                code="USER_MUTED",
+                message="Cannot send chat messages to an ended DJ Lounge.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="LOUNGE_ENDED",
             )
 
-    now_dt = utc_now()
-    created_dt = lounge.created_at
-    if created_dt.tzinfo is None:
-        created_dt = created_dt.replace(tzinfo=timezone.utc)
-    ts_seconds = max(0, int((now_dt - created_dt).total_seconds()))
+        membership = await assert_lounge_participant(db, lounge, current_user)
 
-    chat_msg = ChatMessage(
-        id=f"msg_{uuid.uuid4().hex[:10]}",
-        lounge_id=lounge.id,
-        user_id=current_user.id,
-        msg_type="chat",
-        body=payload.body,
-        sentiment_score=None,
-        sentiment_bucket=None,
-        source_events=[],
-        ts_seconds=ts_seconds,
-        created_at=now_dt,
-    )
+        # Check if participant is muted
+        if current_user.id in membership.get("mutedUserIds", set()):
+            is_host = (current_user.id == lounge.host_user_id)
+            is_admin = (current_user.role == "admin")
+            if not is_host and not is_admin:
+                raise AppException(
+                    message="You have been muted by the Host and cannot send chat messages.",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    code="USER_MUTED",
+                )
 
-    if use_batch_persistence:
-        batch_persistence.enqueue_chat_message(chat_msg)
-    else:
-        db.add(chat_msg)
-        try:
-            await db.commit()
-            await db.refresh(chat_msg)
-        except Exception as exc:
-            await db.rollback()
-            logger.error(f"Failed to persist chat message in lounge '{lounge_id}': {exc}", exc_info=exc)
-            raise AppException(
-                message="Failed to persist chat message.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                code="PERSISTENCE_FAILED",
-            ) from exc
+        created_dt = lounge.created_at
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
 
-    display_name = current_user.display_name or f"User {current_user.id}"
-    await broadcast_chat_message(
-        lounge_id=lounge_id,
-        chat_message=chat_msg,
-        display_name=display_name,
-    )
+        now_dt = utc_now()
+        now_ts = now_dt.timestamp()
+        ts_seconds = max(0, int((now_dt - created_dt).total_seconds()))
+
+        chat_msg = ChatMessage(
+            id=f"msg_{uuid.uuid4().hex[:10]}",
+            lounge_id=lounge_id,
+            user_id=current_user.id,
+            msg_type="chat",
+            body=payload.body,
+            sentiment_score=classification.score,
+            sentiment_bucket=classification.bucket,
+            source_events=[],
+            ts_seconds=ts_seconds,
+            created_at=now_dt,
+        )
+
+        if use_batch_persistence:
+            sentiment_snapshot = sentiment_engine.record_sample(
+                lounge_id=lounge_id,
+                classification=classification,
+                message_id=chat_msg.id,
+                now=now_ts,
+            )
+            sentiment_tick_event = QueueEvent(
+                id=f"qev_{uuid.uuid4().hex[:10]}",
+                lounge_id=lounge_id,
+                user_id=current_user.id,
+                event_type="sentimentTick",
+                payload={
+                    "rollingScore": sentiment_snapshot.rolling_score,
+                    "windowSeconds": sentiment_snapshot.window_seconds,
+                    "sampleSize": sentiment_snapshot.sample_size,
+                    "messageId": chat_msg.id,
+                    "sentimentScore": classification.score,
+                    "sentimentBucket": classification.bucket,
+                },
+                ts=_next_event_ts_ms(),
+                created_at=now_dt,
+            )
+            batch_persistence.enqueue_chat_message(chat_msg)
+            batch_persistence.enqueue_queue_event(sentiment_tick_event)
+        else:
+            preview_snapshot = sentiment_engine.preview_with_sample(
+                lounge_id=lounge_id,
+                classification=classification,
+                now=now_ts,
+            )
+            sentiment_tick_event = QueueEvent(
+                id=f"qev_{uuid.uuid4().hex[:10]}",
+                lounge_id=lounge_id,
+                user_id=current_user.id,
+                event_type="sentimentTick",
+                payload={
+                    "rollingScore": preview_snapshot.rolling_score,
+                    "windowSeconds": preview_snapshot.window_seconds,
+                    "sampleSize": preview_snapshot.sample_size,
+                    "messageId": chat_msg.id,
+                    "sentimentScore": classification.score,
+                    "sentimentBucket": classification.bucket,
+                },
+                ts=_next_event_ts_ms(),
+                created_at=now_dt,
+            )
+            db.add(chat_msg)
+            db.add(sentiment_tick_event)
+            try:
+                await db.commit()
+                await db.refresh(chat_msg)
+            except Exception as exc:
+                await db.rollback()
+                logger.error(f"Failed to persist chat message in lounge '{lounge_id}': {exc}", exc_info=exc)
+                raise AppException(
+                    message="Failed to persist chat message.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    code="PERSISTENCE_FAILED",
+                ) from exc
+
+            sentiment_snapshot = sentiment_engine.record_sample(
+                lounge_id=lounge_id,
+                classification=classification,
+                message_id=chat_msg.id,
+                now=now_ts,
+            )
+
+        await broadcast_chat_message(
+            lounge_id=lounge_id,
+            chat_message=chat_msg,
+            display_name=display_name,
+        )
+        await broadcast_sentiment_score(
+            lounge_id=lounge_id,
+            snapshot=sentiment_snapshot,
+        )
     return chat_msg
 
 
@@ -1669,11 +1779,14 @@ async def get_ai_segue_recommendation(
             code="NO_COMPATIBLE_SEGUE_CANDIDATES",
         )
 
-    # 3. Evaluate acoustic compatibility and 50/30/20 ranking (REQ-009, REQ-031..033)
+    # 3. Evaluate acoustic compatibility and 50/30/20 ranking (REQ-009, REQ-031..033, REQ-035, REQ-092)
     bpm_tolerance = float(
         lounge.bpm_tolerance_pct if lounge.bpm_tolerance_pct is not None else 8.0
     )
-    sentiment_score = float(payload.currentSentimentScore if payload.currentSentimentScore is not None else 0.5)
+    if payload.currentSentimentScore is not None:
+        sentiment_score = float(payload.currentSentimentScore)
+    else:
+        sentiment_score = sentiment_engine.get_room_sentiment(lounge_id).rolling_score
 
     best_match, all_evaluations = select_best_segue(
         current_track=current_track,
@@ -1733,6 +1846,7 @@ async def get_ai_segue_recommendation(
                 "selectedTrackId": best_match.track_id,
                 "matchReason": match_reason_dict,
                 "sourceEvents": list(source_events),
+                "sentimentScore": sentiment_score,
             },
             ts=_next_event_ts_ms(),
             created_at=now_dt,
