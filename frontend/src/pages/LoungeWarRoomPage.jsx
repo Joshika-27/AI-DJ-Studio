@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import httpClient, { resolveAssetUrl } from '../api/httpClient';
 import RagQaDrawer from '../components/aidj/RagQaDrawer';
 import TransitionBanterFeed from '../components/aidj/TransitionBanterFeed';
+import LiveChatPanel from '../components/chat/LiveChatPanel';
+import SentimentMeter from '../components/chat/SentimentMeter';
 import HostModerationBar from '../components/lounge/HostModerationBar';
 import { useAuth } from '../context/AuthContext';
 import { useLoungeWebSocket } from '../hooks/useLoungeWebSocket';
@@ -12,7 +14,7 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
   const [loading, setLoading] = useState(!initialLounge);
   const [error, setError] = useState(null);
 
-  // Real-time WebSocket connection hook (Module 8.6B — REQ-060, REQ-061, REQ-070)
+  // Real-time WebSocket connection hook (Module 8.6B, 10, 11 — single shared connection)
   const {
     connectionStatus,
     latencyMs,
@@ -20,9 +22,15 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
     nowPlaying: wsNowPlaying,
     queue: wsQueue,
     queueVersion,
+    chatMessages = [],
     aiAnnouncements = [],
+    typingUsers = [],
+    sentiment,
     hostStatus,
     voteTrack,
+    sendChatMessage,
+    sendTyping,
+    sendReaction,
     connect: reconnectWebSocket,
   } = useLoungeWebSocket(loungeId);
 
@@ -73,6 +81,11 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
   const effectiveQueue = wsQueue.length > 0 || queueVersion > 0 ? wsQueue : lounge?.nextUp || [];
   const isMutationsFrozen = hostStatus?.mutationsFrozen || hostStatus?.status === 'host_disconnected';
   const isVotingDisabled = isMutationsFrozen || connectionStatus !== 'connected';
+  const isCurrentUserMuted = Boolean(
+    user?.id &&
+      (lounge?.moderationState?.mutedUserIds?.includes(user.id) ||
+        (lounge?.participants || []).some((p) => p.userId === user.id && p.isMuted))
+  );
 
   // Lightweight track lookup map and ordered track list (preferring live WS state)
   const trackLookup = {};
@@ -456,7 +469,29 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
               onReconnect={reconnectWebSocket}
             />
 
-            {/* Card 4: Room Participants (Existing REST Presence) */}
+            {/* Card 4: Live Room Sentiment Meter (Module 11 Frontend) */}
+            <SentimentMeter
+              sentiment={sentiment}
+              fallbackScore={lounge.sentimentScore}
+              connectionStatus={connectionStatus}
+              onReconnect={reconnectWebSocket}
+            />
+
+            {/* Card 5: Live Lounge Chat with Per-Message Sentiment Badges (Module 11 Frontend) */}
+            <LiveChatPanel
+              messages={chatMessages}
+              typingUsers={typingUsers}
+              connectionStatus={connectionStatus}
+              loungeStatus={lounge.status}
+              currentUserId={user?.id || null}
+              isCurrentUserMuted={isCurrentUserMuted}
+              onSendMessage={sendChatMessage}
+              onTyping={sendTyping}
+              onReaction={sendReaction}
+              onReconnect={reconnectWebSocket}
+            />
+
+            {/* Card 6: Room Participants (Existing REST Presence) */}
             <div className="card">
               <h3 style={{ marginTop: 0 }}>
                 Room Participants ({lounge.participants?.length || 0})

@@ -960,4 +960,112 @@ describe('useLoungeWebSocket (Module 8.6A)', () => {
       harness.unmount();
     });
   });
+
+  // --------------------------------------------------------------------------
+  // 11. Live Chat Sentiment Score & Reconnect Preservation (Module 11)
+  // --------------------------------------------------------------------------
+  describe('Live Sentiment Score & Chat Sentiment Normalization (Module 11)', () => {
+    it('updates sentiment rollingScore, windowSeconds, sampleSize, and trend on lounge.sentiment.score events', () => {
+      const harness = createHookHarness((id) =>
+        useLoungeWebSocket(id, {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_sent',
+        })
+      );
+      harness.render('lounge_sent');
+      const ws = MockWebSocket.instances[0];
+      ws.simulateOpen();
+
+      // Initial snapshot sets neutral baseline
+      ws.simulateMessage({
+        event: 'lounge.state.snapshot',
+        loungeId: 'lounge_sent',
+        payload: {
+          sentiment: { rollingScore: 0.5, windowSeconds: 60, sampleSize: 0 },
+          chatHistory: [],
+        },
+        ts: 1700000100000,
+      });
+      expect(harness.result.sentiment.rollingScore).toBe(0.5);
+      expect(harness.result.sentiment.sampleSize).toBe(0);
+      expect(harness.result.sentiment.trend).toBe('steady');
+
+      // Positive burst lifts score -> trend: 'rising'
+      ws.simulateMessage({
+        event: 'lounge.sentiment.score',
+        loungeId: 'lounge_sent',
+        payload: { rollingScore: 0.84, windowSeconds: 60, sampleSize: 3 },
+        ts: 1700000105000,
+      });
+      expect(harness.result.sentiment.rollingScore).toBe(0.84);
+      expect(harness.result.sentiment.sampleSize).toBe(3);
+      expect(harness.result.sentiment.previousScore).toBe(0.5);
+      expect(harness.result.sentiment.trend).toBe('rising');
+
+      // Negative burst drops score -> trend: 'falling'
+      ws.simulateMessage({
+        event: 'lounge.sentiment.score',
+        loungeId: 'lounge_sent',
+        payload: { rollingScore: 0.31, windowSeconds: 60, sampleSize: 8 },
+        ts: 1700000110000,
+      });
+      expect(harness.result.sentiment.rollingScore).toBe(0.31);
+      expect(harness.result.sentiment.sampleSize).toBe(8);
+      expect(harness.result.sentiment.previousScore).toBe(0.84);
+      expect(harness.result.sentiment.trend).toBe('falling');
+
+      harness.unmount();
+    });
+
+    it('preserves existing chatMessages across reconnect snapshots with empty chatHistory and resets on lounge switch', () => {
+      const harness = createHookHarness((id) =>
+        useLoungeWebSocket(id, {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_sent',
+        })
+      );
+      harness.render('lounge_alpha');
+      const ws1 = MockWebSocket.instances[0];
+      ws1.simulateOpen();
+
+      // Receive live chat with sentimentBucket
+      ws1.simulateMessage({
+        event: 'lounge.chat.message',
+        loungeId: 'lounge_alpha',
+        payload: {
+          messageId: 'msg_s1',
+          userId: 'u_2',
+          displayName: 'Alex',
+          body: 'Absolute banger! 🔥',
+          sentimentBucket: 'POSITIVE',
+          tsSeconds: 12,
+          createdAt: '2026-09-18T12:00:00Z',
+        },
+        ts: 1700000200000,
+      });
+      expect(harness.result.chatMessages).toHaveLength(1);
+      expect(harness.result.chatMessages[0].sentimentBucket).toBe('positive');
+
+      // Simulate reconnect snapshot with empty chatHistory and live sentiment
+      ws1.simulateMessage({
+        event: 'lounge.state.snapshot',
+        loungeId: 'lounge_alpha',
+        payload: {
+          chatHistory: [],
+          sentiment: { rollingScore: 0.88, windowSeconds: 60, sampleSize: 1 },
+        },
+        ts: 1700000205000,
+      });
+      expect(harness.result.chatMessages).toHaveLength(1);
+      expect(harness.result.sentiment.rollingScore).toBe(0.88);
+      expect(harness.result.sentiment.sampleSize).toBe(1);
+
+      // Switching lounges resets both sentiment and chatMessages cleanly
+      harness.render('lounge_beta');
+      expect(harness.result.chatMessages).toEqual([]);
+      expect(harness.result.sentiment.rollingScore).toBe(0.5);
+      expect(harness.result.sentiment.sampleSize).toBe(0);
+      harness.unmount();
+    });
+  });
 });

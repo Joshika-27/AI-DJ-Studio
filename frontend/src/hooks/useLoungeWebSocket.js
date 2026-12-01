@@ -9,9 +9,10 @@
  *     - lounge.state.snapshot (immediate state synchronization)
  *     - lounge.queue.update (version-guarded monotonic queue updates)
  *     - lounge.presence.update (participant joins/leaves)
- *     - lounge.chat.message (real-time chat stream)
+ *     - lounge.chat.message (real-time chat stream with sentimentBucket)
  *     - lounge.chat.typing (user typing indicators with auto-expiry)
  *     - lounge.chat.reaction (message emoji reactions)
+ *     - lounge.sentiment.score (rolling 60s room sentiment updates)
  *     - lounge.host.status (host disconnect, mutation freeze, Co-DJ promotion)
  *     - lounge.ai.dj_announcement (AI DJ transition banter & grounded callouts)
  *     - lounge.sync.pong (client-server clock and roundtrip latency calculation)
@@ -33,6 +34,79 @@ const RECONNECT_GRACE_WINDOW_MS = 15000;
 const PING_INTERVAL_MS = 10000;
 const TYPING_TIMEOUT_MS = 4000;
 const MAX_AI_ANNOUNCEMENTS = 50;
+const MAX_CHAT_MESSAGES = 200;
+const SENTIMENT_TREND_EPSILON = 0.02;
+
+export const DEFAULT_SENTIMENT_STATE = Object.freeze({
+  rollingScore: 0.5,
+  windowSeconds: 60,
+  sampleSize: 0,
+  previousScore: null,
+  trend: 'steady',
+  updatedAt: null,
+});
+
+const VALID_SENTIMENT_BUCKETS = new Set(['positive', 'neutral', 'negative']);
+
+export function normalizeSentimentBucket(value) {
+  if (typeof value !== 'string') {
+    return 'neutral';
+  }
+  const normalized = value.trim().toLowerCase();
+  return VALID_SENTIMENT_BUCKETS.has(normalized) ? normalized : 'neutral';
+}
+
+export function normalizeSentimentPayload(
+  payload,
+  prev = DEFAULT_SENTIMENT_STATE,
+  ts = null,
+  { isLiveUpdate = false } = {}
+) {
+  const safePrev = prev || DEFAULT_SENTIMENT_STATE;
+  const rawScore = Number(payload?.rollingScore);
+  const clampedScore = Number.isFinite(rawScore)
+    ? Math.round(Math.max(0, Math.min(1, rawScore)) * 10000) / 10000
+    : safePrev.rollingScore;
+
+  const rawWindow = Number(payload?.windowSeconds);
+  const windowSeconds =
+    Number.isFinite(rawWindow) && rawWindow > 0
+      ? Math.round(rawWindow)
+      : safePrev.windowSeconds || 60;
+
+  const rawSamples = Number(payload?.sampleSize);
+  const sampleSize =
+    Number.isFinite(rawSamples) && rawSamples >= 0
+      ? Math.round(rawSamples)
+      : safePrev.sampleSize || 0;
+
+  let previousScore = safePrev.previousScore ?? null;
+  let trend = 'steady';
+
+  if (sampleSize === 0) {
+    previousScore = null;
+    trend = 'steady';
+  } else if (isLiveUpdate || safePrev.updatedAt !== null) {
+    previousScore = safePrev.rollingScore;
+    const delta = clampedScore - safePrev.rollingScore;
+    if (delta >= SENTIMENT_TREND_EPSILON) {
+      trend = 'rising';
+    } else if (delta <= -SENTIMENT_TREND_EPSILON) {
+      trend = 'falling';
+    } else {
+      trend = 'steady';
+    }
+  }
+
+  return {
+    rollingScore: clampedScore,
+    windowSeconds,
+    sampleSize,
+    previousScore,
+    trend,
+    updatedAt: typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now(),
+  };
+}
 
 export const TERMINAL_CLOSE_CODES = new Set([
   4001, // Unauthorized / Expired token
@@ -109,11 +183,7 @@ export function useLoungeWebSocket(loungeId, options = {}) {
     votes: {},
     closesAt: null,
   });
-  const [sentiment, setSentiment] = useState({
-    rollingScore: 0.5,
-    windowSeconds: 60,
-    sampleSize: 0,
-  });
+  const [sentiment, setSentiment] = useState({ ...DEFAULT_SENTIMENT_STATE });
   const [hostStatus, setHostStatus] = useState({
     status: 'connected',
     activeHostUserId: null,
@@ -261,19 +331,29 @@ export function useLoungeWebSocket(loungeId, options = {}) {
           if (Array.isArray(payload.participants)) {
             setParticipants(payload.participants);
           }
-          if (Array.isArray(payload.chatHistory)) {
-            // Normalize chat history messages
+          if (Array.isArray(payload.chatHistory) && payload.chatHistory.length > 0) {
+            // Normalize chat history messages while preserving existing messages on empty reconnect snapshots
             const formatted = payload.chatHistory.map((m) => ({
               id: m.id || m.messageId,
               messageId: m.id || m.messageId,
               userId: m.userId,
               displayName: m.displayName || m.userId,
               body: m.body,
-              sentimentBucket: m.sentimentBucket || 'neutral',
+              sentimentBucket: normalizeSentimentBucket(m.sentimentBucket),
+              tsSeconds: m.tsSeconds,
               createdAt: m.createdAt,
               reactions: m.reactions || {},
             }));
-            setChatMessages(formatted);
+            setChatMessages((prev) => {
+              const seen = new Set(formatted.map((m) => m.messageId || m.id));
+              const merged = [
+                ...formatted,
+                ...prev.filter((m) => !seen.has(m.messageId || m.id)),
+              ];
+              return merged.length > MAX_CHAT_MESSAGES
+                ? merged.slice(-MAX_CHAT_MESSAGES)
+                : merged;
+            });
           }
           if (Array.isArray(payload.aiAnnouncements)) {
             const normalizedAnnouncements = payload.aiAnnouncements
@@ -304,8 +384,16 @@ export function useLoungeWebSocket(loungeId, options = {}) {
           if (payload.soundclash) {
             setSoundclash(payload.soundclash);
           }
-          if (payload.sentiment) {
-            setSentiment(payload.sentiment);
+          if (payload.sentiment && typeof payload.sentiment === 'object') {
+            const snapshotTs =
+              typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+                ? parsed.ts
+                : Date.now();
+            setSentiment((prev) =>
+              normalizeSentimentPayload(payload.sentiment, prev, snapshotTs, {
+                isLiveUpdate: false,
+              })
+            );
           }
           if (payload.hostStatus) {
             setHostStatus((prev) => ({
@@ -366,7 +454,7 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             userId: payload.userId,
             displayName: payload.displayName || payload.userId,
             body: payload.body,
-            sentimentBucket: payload.sentimentBucket || 'neutral',
+            sentimentBucket: normalizeSentimentBucket(payload.sentimentBucket),
             tsSeconds: payload.tsSeconds,
             createdAt: payload.createdAt || new Date().toISOString(),
             reactions: {},
@@ -376,10 +464,28 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             if (prev.some((m) => m.messageId === newMsg.messageId)) {
               return prev;
             }
-            return [...prev, newMsg];
+            const next = [...prev, newMsg];
+            return next.length > MAX_CHAT_MESSAGES
+              ? next.slice(-MAX_CHAT_MESSAGES)
+              : next;
           });
           // Remove from typing if this user sent a message
           removeTypingUser(payload.userId);
+          break;
+        }
+
+        case 'lounge.sentiment.score': {
+          if (payload && typeof payload === 'object') {
+            const eventTs =
+              typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+                ? parsed.ts
+                : Date.now();
+            setSentiment((prev) =>
+              normalizeSentimentPayload(payload, prev, eventTs, {
+                isLiveUpdate: true,
+              })
+            );
+          }
           break;
         }
 
@@ -641,9 +747,12 @@ export function useLoungeWebSocket(loungeId, options = {}) {
     setConnectionStatus('disconnected');
   }, []);
 
-  // Reset lounge-scoped AI announcements when switching lounges
+  // Reset lounge-scoped realtime streams when switching lounges
   useEffect(() => {
     setAiAnnouncements([]);
+    setChatMessages([]);
+    setTypingUsers([]);
+    setSentiment({ ...DEFAULT_SENTIMENT_STATE });
   }, [loungeId]);
 
   // Initialize connection on mount or loungeId change

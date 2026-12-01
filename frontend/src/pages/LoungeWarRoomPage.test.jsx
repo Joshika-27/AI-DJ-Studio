@@ -94,13 +94,26 @@ describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B 
       nowPlaying: null, // falls back to REST lounge.nowPlaying
       queue: [],
       queueVersion: 1,
+      chatMessages: [],
       aiAnnouncements: [],
+      typingUsers: [],
+      sentiment: {
+        rollingScore: 0.5,
+        windowSeconds: 60,
+        sampleSize: 0,
+        previousScore: null,
+        trend: 'steady',
+        updatedAt: null,
+      },
       hostStatus: {
         status: 'connected',
         activeHostUserId: 'u_101',
         mutationsFrozen: false,
       },
       voteTrack: vi.fn(),
+      sendChatMessage: vi.fn(),
+      sendTyping: vi.fn(),
+      sendReaction: vi.fn(),
       connect: vi.fn(),
       disconnect: vi.fn(),
     };
@@ -413,5 +426,70 @@ describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B 
       />
     );
     expect(endedHtml).toContain('This lounge has ended — AI DJ Q&amp;A is closed.');
+    expect(endedHtml).toContain('This lounge has ended — chat is read-only.');
+  });
+
+  it('integrates SentimentMeter and LiveChatPanel with live sentiment score and per-message sentiment badges', () => {
+    mockWsState.sentiment = {
+      rollingScore: 0.84,
+      windowSeconds: 60,
+      sampleSize: 5,
+      previousScore: 0.62,
+      trend: 'rising',
+      updatedAt: Date.UTC(2026, 8, 18, 12, 40, 0),
+    };
+    mockWsState.chatMessages = [
+      {
+        messageId: 'msg_w1',
+        userId: 'u_202',
+        displayName: 'Alex',
+        body: 'Crowd is going wild! 🔥',
+        sentimentBucket: 'positive',
+        createdAt: '2026-09-18T12:39:50Z',
+        reactions: {},
+      },
+      {
+        messageId: 'msg_w2',
+        userId: 'u_303',
+        displayName: 'Pulse',
+        body: 'When does the next song start?',
+        sentimentBucket: 'neutral',
+        createdAt: '2026-09-18T12:39:55Z',
+        reactions: {},
+      },
+      {
+        messageId: 'msg_w3',
+        userId: 'u_404',
+        displayName: 'Sam',
+        body: 'Feeling kinda bored 😴',
+        sentimentBucket: 'negative',
+        createdAt: '2026-09-18T12:40:00Z',
+        reactions: {},
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+
+    // SentimentMeter reflects live rolling score & trend
+    expect(html).toContain('Room Energy &amp; Sentiment');
+    expect(html).toContain('84%');
+    expect(html).toContain('High Energy');
+    expect(html).toContain('Rising (+22%)');
+    expect(html).toContain('5 msgs sampled');
+
+    // LiveChatPanel displays all 3 sentiment badges from shared WS state
+    expect(html).toContain('Live Lounge Chat (3)');
+    expect(html).toContain('data-testid="chat-sentiment-badge-msg_w1"');
+    expect(html).toContain('data-sentiment="positive"');
+    expect(html).toContain('data-testid="chat-sentiment-badge-msg_w2"');
+    expect(html).toContain('data-sentiment="neutral"');
+    expect(html).toContain('data-testid="chat-sentiment-badge-msg_w3"');
+    expect(html).toContain('data-sentiment="negative"');
   });
 });
