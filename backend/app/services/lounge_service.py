@@ -50,8 +50,15 @@ from app.schemas.queue import (
 )
 from app.schemas.track import _format_bpm_value
 from app.schemas.websocket import LoungeChatMessagePayload, make_ws_envelope
-from app.schemas.segue import MatchReasonSchema, SegueRequestSchema, SegueResponseSchema
+from app.schemas.segue import (
+    MatchReasonSchema,
+    RagQaRequestSchema,
+    RagQaResponseSchema,
+    SegueRequestSchema,
+    SegueResponseSchema,
+)
 from app.services.acoustic_matcher import generate_transition_script, select_best_segue
+from app.services.rag_generator import rag_storyteller
 from app.services.room_state_manager import RoomState, room_state_manager
 from app.websocket.batch_persistence import batch_persistence
 from app.websocket.connection_manager import connection_manager
@@ -1698,9 +1705,42 @@ async def get_ai_segue_recommendation(
         selected_track=selected_track,
         match_reason=match_reason_dict,
         sentiment_score=sentiment_score,
+        verbosity=lounge.ai_verbosity,
     )
 
-    # 5. Optional real-time WebSocket announcement broadcast
+    # 5. Persist dj_announcement in chat_messages and segue event in queue_events (Module 10)
+    now_dt = utc_now()
+    db.add(
+        ChatMessage(
+            id=f"msg_{uuid.uuid4().hex[:10]}",
+            lounge_id=lounge_id,
+            user_id=None,
+            msg_type="dj_announcement",
+            body=script,
+            source_events=list(source_events),
+            ts_seconds=int(payload.currentTs or 0),
+            created_at=now_dt,
+        )
+    )
+    db.add(
+        QueueEvent(
+            id=f"qev_{uuid.uuid4().hex[:10]}",
+            lounge_id=lounge_id,
+            user_id=current_user.id,
+            event_type="segue",
+            payload={
+                "fromTrackId": current_track.id,
+                "selectedTrackId": best_match.track_id,
+                "matchReason": match_reason_dict,
+                "sourceEvents": list(source_events),
+            },
+            ts=_next_event_ts_ms(),
+            created_at=now_dt,
+        )
+    )
+    await db.commit()
+
+    # 6. Optional real-time WebSocket announcement broadcast (strictly post-commit)
     try:
         announcement_envelope = make_ws_envelope(
             event="lounge.ai.dj_announcement",
@@ -1713,9 +1753,12 @@ async def get_ai_segue_recommendation(
         )
         await connection_manager.broadcast(lounge_id, announcement_envelope)
     except Exception as broadcast_err:
-        logger.debug(f"Optional AI DJ announcement broadcast failed: {broadcast_err}")
+        logger.warning(
+            f"Failed to broadcast AI DJ announcement for lounge '{lounge_id}': {broadcast_err}",
+            extra={"loungeId": lounge_id, "error": str(broadcast_err)},
+        )
 
-    # 6. Format exact PRD Section 7.3.3 response contract (REQ-059)
+    # 7. Format exact PRD Section 7.3.3 response contract (REQ-059)
     return SegueResponseSchema(
         selectedTrackId=best_match.track_id,
         matchReason=MatchReasonSchema(
@@ -1728,5 +1771,119 @@ async def get_ai_segue_recommendation(
         ),
         transitionScript=script,
         sourceEvents=source_events,
-        generatedAt=format_iso_utc(utc_now()) or "",
+        generatedAt=format_iso_utc(now_dt) or "",
+    )
+
+
+async def ask_ai_dj_question(
+    db: AsyncSession,
+    lounge_id: str,
+    current_user: User,
+    payload: RagQaRequestSchema,
+) -> RagQaResponseSchema:
+    """Answer a listener question grounded in ingested track timeline metadata (Module 10 — REQ-006, REQ-037, REQ-040)."""
+    lounge = await _load_lounge_with_relations(db, lounge_id)
+
+    # Enforce lounge-scoped participant authorization (owner, admin, or active joined member; never removed)
+    await assert_lounge_participant(db, lounge, current_user)
+
+    if lounge.status == "ended":
+        raise AppException(
+            message="Cannot ask AI DJ questions in an ended DJ Lounge.",
+            status_code=status.HTTP_409_CONFLICT,
+            code="LOUNGE_ENDED",
+        )
+
+    # 1. Resolve target track (explicit trackId or active Now Playing track)
+    target_track_id = payload.trackId or lounge.current_track_id
+    if not target_track_id:
+        room_state = await room_state_manager.get_or_hydrate_room(db, lounge_id)
+        if room_state and room_state.now_playing:
+            target_track_id = room_state.now_playing.track_id
+
+    if not target_track_id:
+        raise AppException(
+            message="No current track is playing in this DJ Lounge. Provide trackId.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="NO_CURRENT_TRACK",
+        )
+
+    stmt_track = (
+        select(Track)
+        .options(selectinload(Track.timeline_events))
+        .where(Track.id == target_track_id)
+    )
+    target_track = (await db.execute(stmt_track)).scalar_one_or_none()
+    if not target_track:
+        raise AppException(
+            message=f"Track '{target_track_id}' not found in catalog.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="TRACK_NOT_FOUND",
+        )
+
+    # 2. Generate grounded RAG answer with 1.8s LLM timeout & deterministic fallback (REQ-006, REQ-037, REQ-040)
+    qa_result = await rag_storyteller.answer_question_async(
+        question=payload.question,
+        track=target_track,
+        verbosity=lounge.ai_verbosity,
+    )
+
+    # 3. Persist ai_qa analytics event always; persist room-wide ai_answer only when grounded
+    now_dt = utc_now()
+    if qa_result.grounded:
+        db.add(
+            ChatMessage(
+                id=f"msg_{uuid.uuid4().hex[:10]}",
+                lounge_id=lounge_id,
+                user_id=None,
+                msg_type="ai_answer",
+                body=qa_result.answer,
+                source_events=list(qa_result.source_events),
+                ts_seconds=0,
+                created_at=now_dt,
+            )
+        )
+    db.add(
+        QueueEvent(
+            id=f"qev_{uuid.uuid4().hex[:10]}",
+            lounge_id=lounge_id,
+            user_id=current_user.id,
+            event_type="ai_qa",
+            payload={
+                "trackId": target_track.id,
+                "question": payload.question,
+                "grounded": qa_result.grounded,
+                "sourceEvents": list(qa_result.source_events),
+            },
+            ts=_next_event_ts_ms(),
+            created_at=now_dt,
+        )
+    )
+    await db.commit()
+
+    # 4. Broadcast lounge.ai.dj_announcement post-commit only for grounded public answers (REQ-067)
+    if qa_result.grounded:
+        try:
+            announcement_envelope = make_ws_envelope(
+                event="lounge.ai.dj_announcement",
+                lounge_id=lounge_id,
+                payload={
+                    "text": qa_result.answer,
+                    "relatedTrackId": target_track.id,
+                    "sourceEvents": list(qa_result.source_events),
+                },
+            )
+            await connection_manager.broadcast(lounge_id, announcement_envelope)
+        except Exception as broadcast_err:
+            logger.warning(
+                f"Failed to broadcast AI DJ Q&A announcement for lounge '{lounge_id}': {broadcast_err}",
+                extra={"loungeId": lounge_id, "error": str(broadcast_err)},
+            )
+
+    return RagQaResponseSchema(
+        answer=qa_result.answer,
+        trackId=target_track.id,
+        sourceEvents=list(qa_result.source_events),
+        grounded=qa_result.grounded,
+        generatedAt=format_iso_utc(now_dt) or "",
     )

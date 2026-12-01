@@ -23,9 +23,15 @@ from app.schemas.queue import (
     QueueResponse,
     QueueVoteRequest,
 )
-from app.schemas.segue import SegueRequestSchema, SegueResponseSchema
+from app.schemas.segue import (
+    RagQaRequestSchema,
+    RagQaResponseSchema,
+    SegueRequestSchema,
+    SegueResponseSchema,
+)
 from app.services.lounge_service import (
     add_track_to_lounge_queue,
+    ask_ai_dj_question,
     create_lounge,
     end_lounge,
     get_ai_segue_recommendation,
@@ -265,6 +271,27 @@ async def request_ai_segue(
 ) -> SegueResponseSchema:
     """Evaluate acoustic feature vectors (BPM ±8%, Camelot wheel), rank candidates (50/30/20), and generate RAG transition script (REQ-009, REQ-031..033, REQ-059)."""
     return await get_ai_segue_recommendation(
+        db=db,
+        lounge_id=id.strip(),
+        current_user=current_user,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/lounges/{id}/ai/qa",
+    response_model=RagQaResponseSchema,
+    status_code=status.HTTP_200_OK,
+    summary="Ask AI DJ a grounded RAG question about current or specified track (Module 10 — REQ-037, REQ-040)",
+)
+async def ask_ai_qa(
+    payload: RagQaRequestSchema,
+    id: str = Path(..., min_length=1, max_length=64),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RagQaResponseSchema:
+    """Answer natural-language listener questions strictly grounded in ingested track metadata with sourceEvents citations."""
+    return await ask_ai_dj_question(
         db=db,
         lounge_id=id.strip(),
         current_user=current_user,

@@ -315,96 +315,19 @@ def generate_transition_script(
     selected_track: Any,
     match_reason: Dict[str, Any],
     sentiment_score: float = 0.5,
+    verbosity: str = "normal",
 ) -> Tuple[str, List[str]]:
     """Generate grounded transition script and cite source timeline events (REQ-036, REQ-040).
 
-    Verifies ground truth against track timeline events and acoustic properties without hallucination.
+    Delegates to the unified Module 10 RAG grounded banter generator so citation discipline
+    and verbosity modes stay consistent across segue matching and AI DJ banter.
     """
-    def _get(obj: Any, key: str, default: Any = None) -> Any:
-        if isinstance(obj, dict):
-            return obj.get(key, default)
-        return getattr(obj, key, default)
+    from app.services.rag_generator import generate_grounded_banter
 
-    current_title = _get(current_track, "title", "Current Track")
-    selected_title = _get(selected_track, "title", "Next Track")
-    selected_artist = _get(selected_track, "artist", "Unknown Artist")
-    selected_key = _get(selected_track, "camelot_key", "")
-    bpm_delta = match_reason.get("bpmDeltaPct", 0.0)
-    camelot_rel = match_reason.get("camelotRelation", "compatible")
-    tempo_mode = match_reason.get("tempoMode", "standard")
-
-    # Extract timeline events for RAG citation (prioritizing sample_credit > trivia > other)
-    def _pick_best_event(track_obj: Any) -> Optional[Tuple[str, str, str]]:
-        events = _get(track_obj, "timeline_events", []) or []
-        if not events and isinstance(track_obj, dict):
-            events = track_obj.get("timeline", []) or []
-        valid_events: List[Tuple[int, int, str, str, str]] = []
-        priority_map = {"sample_credit": 0, "trivia": 1}
-        for idx, evt in enumerate(events):
-            evt_id = _get(evt, "id", "")
-            evt_type = str(_get(evt, "event_type", "") or _get(evt, "type", "")).strip().lower()
-            evt_text = str(_get(evt, "text_body", "") or _get(evt, "text", "")).strip()
-            if evt_id and evt_text:
-                valid_events.append((priority_map.get(evt_type, 2), idx, str(evt_id), evt_type, evt_text))
-        if not valid_events:
-            return None
-        valid_events.sort(key=lambda item: (item[0], item[1]))
-        _, _, best_id, best_type, best_text = valid_events[0]
-        return best_id, best_type, best_text
-
-    source_events: List[str] = []
-    metadata_snippet = ""
-
-    selected_best = _pick_best_event(selected_track)
-    if selected_best is not None:
-        evt_id, evt_type, evt_text = selected_best
-        source_events.append(evt_id)
-        if evt_type == "sample_credit":
-            metadata_snippet = f"featuring {evt_text}"
-        else:
-            metadata_snippet = f"notably {evt_text}"
-    else:
-        curr_best = _pick_best_event(current_track)
-        if curr_best is not None:
-            evt_id, evt_type, evt_text = curr_best
-            source_events.append(evt_id)
-            if evt_type == "sample_credit":
-                metadata_snippet = f"following {current_title}'s sample of {evt_text}"
-            else:
-                metadata_snippet = f"following {current_title} ({evt_text})"
-
-
-    # Build grounded transition script
-    tempo_phrase = (
-        "sliding into half-time"
-        if tempo_mode == "half_time"
-        else "kicking into double-time"
-        if tempo_mode == "double_time"
-        else f"at a near-identical tempo ({bpm_delta}% delta)"
-        if bpm_delta < 2.0
-        else f"holding steady within {bpm_delta}% tempo"
+    return generate_grounded_banter(
+        current_track=current_track,
+        selected_track=selected_track,
+        match_reason=match_reason,
+        sentiment_score=sentiment_score,
+        verbosity=verbosity,
     )
-
-    relation_phrase = (
-        f"locking in {selected_key}"
-        if camelot_rel == "identical"
-        else f"stepping harmonic wheel into {selected_key}"
-        if camelot_rel == "adjacent"
-        else f"switching mood into relative key {selected_key}"
-    )
-
-    energy_phrase = (
-        "Keeping the energy up"
-        if sentiment_score >= 0.6
-        else "Cooling the room down with deep resonance"
-        if sentiment_score <= 0.4
-        else "Flowing naturally with the crowd"
-    )
-
-    if metadata_snippet:
-        script = f"{energy_phrase} — {relation_phrase} on '{selected_title}' by {selected_artist} ({metadata_snippet}), {tempo_phrase}."
-    else:
-        script = f"{energy_phrase} — {relation_phrase} on '{selected_title}' by {selected_artist}, {tempo_phrase}."
-
-
-    return script, source_events
