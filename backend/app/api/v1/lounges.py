@@ -23,10 +23,12 @@ from app.schemas.queue import (
     QueueResponse,
     QueueVoteRequest,
 )
+from app.schemas.segue import SegueRequestSchema, SegueResponseSchema
 from app.services.lounge_service import (
     add_track_to_lounge_queue,
     create_lounge,
     end_lounge,
+    get_ai_segue_recommendation,
     get_lounge_detail,
     get_lounge_queue_state,
     join_lounge_by_invite_code,
@@ -246,4 +248,25 @@ async def get_queue(
         db=db,
         lounge_id=id.strip(),
         current_user=current_user,
+    )
+
+
+@router.post(
+    "/lounges/{id}/ai/segue",
+    response_model=SegueResponseSchema,
+    status_code=status.HTTP_200_OK,
+    summary="Request AI DJ next-segue decision and transition script (Mandatory PRD Section 7.3.3, REQ-059)",
+)
+async def request_ai_segue(
+    payload: SegueRequestSchema,
+    id: str = Path(..., min_length=1, max_length=64),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> SegueResponseSchema:
+    """Evaluate acoustic feature vectors (BPM ±8%, Camelot wheel), rank candidates (50/30/20), and generate RAG transition script (REQ-009, REQ-031..033, REQ-059)."""
+    return await get_ai_segue_recommendation(
+        db=db,
+        lounge_id=id.strip(),
+        current_user=current_user,
+        payload=payload,
     )

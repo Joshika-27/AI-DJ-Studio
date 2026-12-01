@@ -50,6 +50,8 @@ from app.schemas.queue import (
 )
 from app.schemas.track import _format_bpm_value
 from app.schemas.websocket import LoungeChatMessagePayload, make_ws_envelope
+from app.schemas.segue import MatchReasonSchema, SegueRequestSchema, SegueResponseSchema
+from app.services.acoustic_matcher import generate_transition_script, select_best_segue
 from app.services.room_state_manager import RoomState, room_state_manager
 from app.websocket.batch_persistence import batch_persistence
 from app.websocket.connection_manager import connection_manager
@@ -1555,3 +1557,176 @@ async def handle_host_reconnect(
         extra={"loungeId": lounge_id, "hostUserId": reconnected_user_id},
     )
     return host_status_payload
+
+
+async def get_ai_segue_recommendation(
+    db: AsyncSession,
+    lounge_id: str,
+    current_user: User,
+    payload: SegueRequestSchema,
+) -> SegueResponseSchema:
+    """Evaluate candidate tracks and select best segue using BPM & Camelot rules (REQ-009, REQ-031..033, REQ-059)."""
+    lounge = await _load_lounge_with_relations(db, lounge_id)
+
+    # Enforce lounge-scoped participant authorization (owner, admin, or active joined member; never removed)
+    await assert_lounge_participant(db, lounge, current_user)
+
+    if lounge.status == "ended":
+        raise AppException(
+            message="Cannot request AI segue recommendations for an ended DJ Lounge.",
+            status_code=status.HTTP_409_CONFLICT,
+            code="LOUNGE_ENDED",
+        )
+
+    # 1. Determine current track
+    current_track_id = payload.currentTrackId or lounge.current_track_id
+    if not current_track_id:
+        room_state = await room_state_manager.get_or_hydrate_room(db, lounge_id)
+        if room_state and room_state.now_playing:
+            current_track_id = room_state.now_playing.track_id
+
+    if not current_track_id:
+        raise AppException(
+            message="No current track is playing in this DJ Lounge. Provide currentTrackId.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="NO_CURRENT_TRACK",
+        )
+
+    stmt_curr = (
+        select(Track)
+        .options(selectinload(Track.timeline_events))
+        .where(Track.id == current_track_id)
+    )
+    current_track = (await db.execute(stmt_curr)).scalar_one_or_none()
+    if not current_track:
+        raise AppException(
+            message=f"Current track '{current_track_id}' not found in catalog.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="TRACK_NOT_FOUND",
+        )
+
+    # 2. Determine candidate tracks (always excluding self-segue candidate current_track.id)
+    candidate_ids = payload.candidateTrackIds
+    if candidate_ids is not None:
+        stmt_cand = (
+            select(Track)
+            .options(selectinload(Track.timeline_events))
+            .where(Track.id.in_(candidate_ids))
+        )
+        fetched_candidates = (await db.execute(stmt_cand)).scalars().all()
+        if not fetched_candidates:
+            raise AppException(
+                message="None of the specified candidate tracks were found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="CANDIDATE_TRACKS_NOT_FOUND",
+            )
+        candidate_tracks = [t for t in fetched_candidates if t.id != current_track.id]
+    else:
+        # Use tracks from Next Up queue
+        room_state = await room_state_manager.get_or_hydrate_room(db, lounge_id)
+        if room_state and room_state.next_up:
+            raw_queue_ids = [item.track_id for item in room_state.next_up]
+        else:
+            q_stmt = (
+                select(QueueEntry.track_id)
+                .where(QueueEntry.lounge_id == lounge_id)
+                .order_by(QueueEntry.position.asc())
+            )
+            raw_queue_ids = list((await db.execute(q_stmt)).scalars().all())
+
+        if not raw_queue_ids:
+            # Fallback to catalog tracks excluding current track when queue is genuinely empty
+            cat_stmt = (
+                select(Track)
+                .options(selectinload(Track.timeline_events))
+                .where(Track.id != current_track.id)
+                .limit(10)
+            )
+            candidate_tracks = (await db.execute(cat_stmt)).scalars().all()
+        else:
+            cand_ids = [tid for tid in raw_queue_ids if tid != current_track.id]
+            if not cand_ids:
+                candidate_tracks = []
+            else:
+                stmt_cand = (
+                    select(Track)
+                    .options(selectinload(Track.timeline_events))
+                    .where(Track.id.in_(cand_ids), Track.id != current_track.id)
+                )
+                candidate_tracks = (await db.execute(stmt_cand)).scalars().all()
+
+    if not candidate_tracks:
+        raise AppException(
+            message="No eligible non-self candidate tracks available to evaluate segue.",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code="NO_COMPATIBLE_SEGUE_CANDIDATES",
+        )
+
+    # 3. Evaluate acoustic compatibility and 50/30/20 ranking (REQ-009, REQ-031..033)
+    bpm_tolerance = float(
+        lounge.bpm_tolerance_pct if lounge.bpm_tolerance_pct is not None else 8.0
+    )
+    sentiment_score = float(payload.currentSentimentScore if payload.currentSentimentScore is not None else 0.5)
+
+    best_match, all_evaluations = select_best_segue(
+        current_track=current_track,
+        candidate_tracks=candidate_tracks,
+        current_sentiment_score=sentiment_score,
+        bpm_tolerance_pct=bpm_tolerance,
+        recent_track_ids=payload.recentTrackIds,
+    )
+
+    if best_match is None:
+        raise AppException(
+            message="Zero candidates satisfy the hard BPM (±8%) and Camelot wheel harmonic compatibility rules (REQ-009, REQ-031, REQ-032).",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code="NO_COMPATIBLE_SEGUE_CANDIDATES",
+        )
+
+    # 4. Generate grounded transition script (REQ-036, REQ-040)
+    selected_track = next((t for t in candidate_tracks if t.id == best_match.track_id), candidate_tracks[0])
+    match_reason_dict = {
+        "bpmDeltaPct": best_match.bpm_delta_pct,
+        "camelotRelation": best_match.camelot_relation,
+        "energyFit": best_match.energy_fit,
+        "harmonicCloseness": best_match.harmonic_closeness,
+        "score": best_match.total_score,
+        "tempoMode": best_match.tempo_mode,
+    }
+    script, source_events = generate_transition_script(
+        current_track=current_track,
+        selected_track=selected_track,
+        match_reason=match_reason_dict,
+        sentiment_score=sentiment_score,
+    )
+
+    # 5. Optional real-time WebSocket announcement broadcast
+    try:
+        announcement_envelope = make_ws_envelope(
+            event="lounge.ai.dj_announcement",
+            lounge_id=lounge_id,
+            payload={
+                "text": script,
+                "relatedTrackId": best_match.track_id,
+                "sourceEvents": source_events,
+            },
+        )
+        await connection_manager.broadcast(lounge_id, announcement_envelope)
+    except Exception as broadcast_err:
+        logger.debug(f"Optional AI DJ announcement broadcast failed: {broadcast_err}")
+
+    # 6. Format exact PRD Section 7.3.3 response contract (REQ-059)
+    return SegueResponseSchema(
+        selectedTrackId=best_match.track_id,
+        matchReason=MatchReasonSchema(
+            bpmDeltaPct=best_match.bpm_delta_pct,
+            camelotRelation=best_match.camelot_relation,
+            energyFit=best_match.energy_fit,
+            harmonicCloseness=best_match.harmonic_closeness,
+            score=best_match.total_score,
+            tempoMode=best_match.tempo_mode,
+        ),
+        transitionScript=script,
+        sourceEvents=source_events,
+        generatedAt=format_iso_utc(utc_now()) or "",
+    )
