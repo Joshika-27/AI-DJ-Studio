@@ -834,38 +834,86 @@ async def end_lounge(
     current_user: User,
 ) -> LoungeEndResponse:
     """End a DJ Lounge session and persist summary timestamps and event log entry with row-level locking (Host/Admin only, REQ-015, M5-03)."""
+    from app.models.soundclash import SoundclashBattle
+    from app.services.soundclash_service import soundclash_service
+
     lock = _get_lounge_lock(lounge_id)
+    ended_now = False
     async with lock:
-        lounge = await _load_lounge_with_relations(db, lounge_id, for_update=True)
-        total_queue_entries = len(lounge.queue_entries or [])
-        membership = await _reconstruct_lounge_membership(db, lounge)
-        _assert_host_of_lounge_or_admin(
-            lounge, current_user, membership["participantRoles"]
-        )
+        # Strict global lock hierarchy: _get_lounge_lock -> soundclash_service.get_lounge_lock -> room_state_manager.get_room_lock
+        # -> DB DJLounge FOR UPDATE -> DB SoundclashBattle FOR UPDATE.
+        async with soundclash_service.get_lounge_lock(lounge_id):
+            async with room_state_manager.get_room_lock(lounge_id):
+                lounge = await _load_lounge_with_relations(db, lounge_id, for_update=True)
+                total_queue_entries = len(lounge.queue_entries or [])
+                membership = await _reconstruct_lounge_membership(db, lounge)
+                _assert_host_of_lounge_or_admin(
+                    lounge, current_user, membership["participantRoles"]
+                )
 
-        if lounge.status != "ended" or lounge.ended_at is None:
-            ended_at = utc_now()
-            lounge.status = "ended"
-            lounge.ended_at = ended_at
+                if lounge.status != "ended" or lounge.ended_at is None:
+                    ended_at = utc_now()
+                    lounge.status = "ended"
+                    lounge.ended_at = ended_at
 
-            end_event = QueueEvent(
-                id=f"qev_{uuid.uuid4().hex[:10]}",
-                lounge_id=lounge.id,
-                user_id=current_user.id,
-                event_type="lounge_ended",
-                payload={
-                    "loungeId": lounge.id,
-                    "hostUserId": current_user.id,
-                    "peakParticipants": lounge.peak_participants,
-                },
-                ts=_next_event_ts_ms(),
-                created_at=ended_at,
-            )
-            db.add(end_event)
-            await db.commit()
-            await db.refresh(lounge)
+                    # Close any open Soundclash battles atomically in the same DB transaction
+                    open_battles_stmt = (
+                        select(SoundclashBattle)
+                        .where(
+                            SoundclashBattle.lounge_id == lounge.id,
+                            SoundclashBattle.status == "open",
+                        )
+                        .with_for_update()
+                        .options(selectinload(SoundclashBattle.candidates))
+                    )
+                    open_battles = (await db.execute(open_battles_stmt)).scalars().all()
+                    for open_battle in open_battles:
+                        open_battle.status = "resolved"
+                        open_battle.winning_track_id = None
+                        db.add(
+                            QueueEvent(
+                                id=f"qev_{uuid.uuid4().hex[:10]}",
+                                lounge_id=lounge.id,
+                                user_id=current_user.id,
+                                event_type="battleResolved",
+                                payload={
+                                    "battleId": open_battle.id,
+                                    "winningTrackId": None,
+                                    "votes": {
+                                        c.track_id: int(c.vote_count or 0)
+                                        for c in open_battle.candidates
+                                    },
+                                    "tieBrokenBy": None,
+                                    "spliced": False,
+                                    "reason": "lounge_ended",
+                                },
+                                ts=_next_event_ts_ms(),
+                                created_at=ended_at,
+                            )
+                        )
+
+                    end_event = QueueEvent(
+                        id=f"qev_{uuid.uuid4().hex[:10]}",
+                        lounge_id=lounge.id,
+                        user_id=current_user.id,
+                        event_type="lounge_ended",
+                        payload={
+                            "loungeId": lounge.id,
+                            "hostUserId": current_user.id,
+                            "peakParticipants": lounge.peak_participants,
+                        },
+                        ts=_next_event_ts_ms(),
+                        created_at=ended_at,
+                    )
+                    db.add(end_event)
+                    await db.commit()
+                    await db.refresh(lounge)
+                    soundclash_service.clear_lounge(lounge.id)
+                    room_state_manager.clear_room_state(lounge.id)
+                    ended_now = True
+
+        if ended_now:
             await batch_persistence.flush_lounge(lounge.id)
-            room_state_manager.clear_room_state(lounge.id)
             connection_manager.clear_lounge(lounge.id)
             sentiment_engine.clear_lounge(lounge.id)
 

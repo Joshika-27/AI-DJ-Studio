@@ -279,6 +279,31 @@ class RoomStateManager:
         """Set active host user ID for a lounge."""
         self._active_host_user_id[lounge_id] = host_user_id
 
+    def set_soundclash_stage(
+        self,
+        lounge_id: str,
+        status_value: str,
+        candidate_track_ids: List[str],
+        active_battle_id: Optional[str] = None,
+    ) -> None:
+        """Synchronize the cached RoomState's Soundclash Stage zone if hydrated."""
+        room = self._rooms.get(lounge_id)
+        if room is not None:
+            room.soundclash_stage = SoundclashStageState(
+                status=status_value,
+                candidate_track_ids=list(candidate_track_ids),
+                active_battle_id=active_battle_id,
+            )
+
+    def restore_room_snapshot(self, lounge_id: str, snapshot: Optional[RoomState]) -> None:
+        """Restore a previously cloned RoomState snapshot after an outer transaction rollback.
+
+        Callers coordinating with `splice_battle_winner_unlocked(..., commit=False)` MUST hold
+        `self.get_room_lock(lounge_id)` across splice, commit, and rollback restoration.
+        """
+        if snapshot is not None:
+            self._rooms[lounge_id] = snapshot
+
     def clear_room_state(self, lounge_id: str) -> None:
         """Purge all in-memory state for an ended lounge."""
         self._rooms.pop(lounge_id, None)
@@ -1168,6 +1193,232 @@ class RoomStateManager:
                 ) from exc
 
             return room
+
+    async def splice_battle_winner(
+        self,
+        db: AsyncSession,
+        lounge_id: str,
+        track_id: str,
+        user_id: str,
+        battle_id: str,
+        *,
+        commit: bool = True,
+    ) -> tuple[RoomState, RoomState]:
+        """Atomically splice a Soundclash winning track into Next Up slot 1 (Module 12 — REQ-022, REQ-038, REQ-042).
+
+        Acquires `self.get_room_lock(lounge_id)` and `SELECT ... FOR UPDATE` on `DJLounge`.
+        For multi-step callers that must commit additional rows in the same DB transaction
+        without releasing the room lock early, acquire `self.get_room_lock(lounge_id)` in the
+        caller and invoke `splice_battle_winner_unlocked(..., commit=False)`.
+        """
+        async with self.get_room_lock(lounge_id):
+            return await self.splice_battle_winner_unlocked(
+                db=db,
+                lounge_id=lounge_id,
+                track_id=track_id,
+                user_id=user_id,
+                battle_id=battle_id,
+                locked_lounge=None,
+                commit=commit,
+            )
+
+    async def splice_battle_winner_unlocked(
+        self,
+        db: AsyncSession,
+        lounge_id: str,
+        track_id: str,
+        user_id: str,
+        battle_id: str,
+        *,
+        locked_lounge: Optional[DJLounge] = None,
+        commit: bool = True,
+    ) -> tuple[RoomState, RoomState]:
+        """Splice a Soundclash winning track into Next Up slot 1 while `self.get_room_lock(lounge_id)` is ALREADY held.
+
+        Handles both:
+        - A brand-new challenger track not currently in Next Up (inserts a new QueueEntry at head).
+        - A challenger track already in Next Up (moves its existing QueueEntry to head without duplicating).
+
+        Returns `(updated_room_state, pre_mutation_snapshot)`. When `commit=False`, flushes SQL
+        without committing so the caller commits battle resolution + queue splicing in a single
+        atomic transaction while keeping `self.get_room_lock(lounge_id)` held through commit/rollback.
+        """
+        if locked_lounge is not None:
+            lounge = locked_lounge
+        else:
+            lounge_stmt = (
+                select(DJLounge)
+                .where(DJLounge.id == lounge_id)
+                .with_for_update()
+                .options(
+                    selectinload(DJLounge.current_track),
+                    selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
+                )
+            )
+            lounge = (await db.execute(lounge_stmt)).scalar_one_or_none()
+            if lounge is None:
+                raise AppException(
+                    message=f"DJ Lounge '{lounge_id}' was not found.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="LOUNGE_NOT_FOUND",
+                )
+
+        room, lounge = await self._get_or_hydrate_room_unlocked(
+            db=db,
+            lounge_id=lounge_id,
+            locked_lounge=lounge,
+        )
+
+        if room.status == "ended":
+            raise AppException(
+                message="Cannot splice battle winner into an ended DJ Lounge.",
+                status_code=status.HTTP_409_CONFLICT,
+                code="LOUNGE_ENDED",
+            )
+
+        if room.now_playing and room.now_playing.track_id == track_id:
+            raise AppException(
+                message=f"Winning track '{track_id}' is already playing in Now Playing.",
+                status_code=status.HTTP_409_CONFLICT,
+                code="TRACK_ALREADY_PLAYING",
+            )
+
+        existing_idx = -1
+        for idx, entry in enumerate(room.next_up):
+            if entry.track_id == track_id:
+                existing_idx = idx
+                break
+
+        new_track_obj: Optional[Track] = None
+        if existing_idx == -1:
+            track_stmt = select(Track).where(Track.id == track_id)
+            new_track_obj = (await db.execute(track_stmt)).scalar_one_or_none()
+            if new_track_obj is None:
+                raise AppException(
+                    message=f"Winning track '{track_id}' does not exist in catalog.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    code="TRACK_NOT_FOUND",
+                )
+
+        snapshot = room.clone()
+        prev_lounge_version = lounge.queue_version
+        old_positions = {e.queue_entry_id: e.position for e in room.next_up}
+        now_dt = utc_now()
+
+        created_db_entry: Optional[QueueEntry] = None
+
+        if existing_idx != -1:
+            target_entry = room.next_up.pop(existing_idx)
+            if not room.next_up:
+                target_entry.position = DEFAULT_SPARSE_STEP
+                room.next_up.append(target_entry)
+            elif existing_idx == 0 and target_entry.position < room.next_up[0].position:
+                room.next_up.insert(0, target_entry)
+            else:
+                head_pos = room.next_up[0].position
+                if head_pos <= MIN_SPARSE_HEAD:
+                    room.next_up.insert(0, target_entry)
+                    self.re_space_positions(room.next_up)
+                else:
+                    target_entry.position = head_pos // 2
+                    room.next_up.insert(0, target_entry)
+        else:
+            assert new_track_obj is not None
+            entry_id = f"qe_{uuid.uuid4().hex[:10]}"
+            seq = room.next_insertion_seq
+            room.next_insertion_seq += 1
+
+            if not room.next_up:
+                new_position = DEFAULT_SPARSE_STEP
+                needs_respace = False
+            else:
+                head_pos = room.next_up[0].position
+                if head_pos <= MIN_SPARSE_HEAD:
+                    new_position = 0
+                    needs_respace = True
+                else:
+                    new_position = head_pos // 2
+                    needs_respace = False
+
+            target_entry = QueueTrackEntry(
+                queue_entry_id=entry_id,
+                track_id=new_track_obj.id,
+                title=new_track_obj.title,
+                artist=new_track_obj.artist,
+                duration_seconds=new_track_obj.duration_seconds,
+                audio_asset_url=new_track_obj.audio_asset_url,
+                bpm=new_track_obj.bpm,
+                camelot_key=new_track_obj.camelot_key,
+                energy=new_track_obj.energy,
+                valence=new_track_obj.valence,
+                position=new_position,
+                vote_count=0,
+                added_by_user_id=user_id,
+                insertion_seq=seq,
+                created_at=now_dt,
+            )
+            room.next_up.insert(0, target_entry)
+            if needs_respace:
+                self.re_space_positions(room.next_up)
+
+            created_db_entry = QueueEntry(
+                id=entry_id,
+                lounge_id=lounge_id,
+                track_id=new_track_obj.id,
+                position=target_entry.position,
+                vote_count=0,
+                added_by_user_id=user_id,
+                created_at=now_dt,
+            )
+
+        lounge.queue_version = prev_lounge_version + 1
+        room.queue_version = lounge.queue_version
+        room.version = lounge.queue_version
+        room.updated_at = now_dt
+        room.last_db_count = len(room.next_up)
+        room.soundclash_stage = SoundclashStageState()
+
+        try:
+            if created_db_entry is not None:
+                db.add(created_db_entry)
+
+            for entry in room.next_up:
+                if created_db_entry is not None and entry.queue_entry_id == created_db_entry.id:
+                    continue
+                prev_p = old_positions.get(entry.queue_entry_id)
+                if prev_p != entry.position:
+                    await db.execute(
+                        update(QueueEntry)
+                        .where(QueueEntry.id == entry.queue_entry_id)
+                        .values(position=entry.position)
+                    )
+
+            await db.execute(
+                update(DJLounge)
+                .where(DJLounge.id == lounge_id)
+                .values(queue_version=lounge.queue_version)
+            )
+
+            if commit:
+                await db.commit()
+            else:
+                await db.flush()
+        except Exception as exc:
+            if commit:
+                await db.rollback()
+            self._rooms[lounge_id] = snapshot
+            lounge.queue_version = prev_lounge_version
+            logger.error(
+                f"Failed to splice Soundclash winner '{track_id}' for battle '{battle_id}' in lounge '{lounge_id}'",
+                exc_info=exc,
+            )
+            raise AppException(
+                message="Failed to splice Soundclash winner into Next Up queue.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                code="PERSISTENCE_FAILED",
+            ) from exc
+
+        return room, snapshot
 
 
 # Singleton instance
