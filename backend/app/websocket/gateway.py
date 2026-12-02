@@ -30,6 +30,9 @@ from app.schemas.websocket import (
     LoungeChatReactionPayload,
     LoungeChatTypingPayload,
     LoungeQueueVotePayload,
+    LoungeSoundclashOpenCommandPayload,
+    LoungeSoundclashResolveCommandPayload,
+    LoungeSoundclashVotePayload,
     make_ws_envelope,
 )
 from app.services.lounge_service import (
@@ -42,6 +45,7 @@ from app.services.lounge_service import (
 )
 from app.services.room_state_manager import room_state_manager
 from app.services.sentiment_engine import sentiment_engine
+from app.services.soundclash_service import soundclash_service
 from app.websocket.batch_persistence import batch_persistence
 from app.websocket.connection_manager import connection_manager
 
@@ -224,13 +228,10 @@ async def websocket_lounge_endpoint(websocket: WebSocket, loungeId: str) -> None
         )
         queue_data = [entry.to_schema().model_dump() for entry in room_state.next_up]
 
-        soundclash_data = {
-            "active": room_state.soundclash_stage.status == "active",
-            "battleId": room_state.soundclash_stage.active_battle_id,
-            "candidates": list(room_state.soundclash_stage.candidate_track_ids),
-            "votes": {},
-            "closesAt": None,
-        }
+        soundclash_data = await soundclash_service.get_or_hydrate_soundclash_snapshot(
+            db=db,
+            lounge_id=lounge.id,
+        )
         sentiment_data = sentiment_engine.get_room_sentiment(lounge.id).to_ws_payload()
         participants_data = [p.model_dump() for p in membership["participants"]]
         if not any(p.get("userId") == user_id for p in participants_data):
@@ -761,6 +762,209 @@ async def websocket_lounge_endpoint(websocket: WebSocket, loungeId: str) -> None
                         },
                     )
                     await connection_manager.broadcast(loungeId, reaction_broadcast)
+
+            elif event_name == "lounge.soundclash.vote":
+                if not envelope_lounge_id:
+                    err_msg = make_ws_envelope(
+                        event="lounge.error",
+                        lounge_id=loungeId,
+                        payload={
+                            "code": "INVALID_PAYLOAD",
+                            "message": "Envelope 'loungeId' is required.",
+                        },
+                    )
+                    await connection_manager.send_personal(websocket, err_msg)
+                    continue
+
+                try:
+                    sc_vote = LoungeSoundclashVotePayload(**payload)
+                except (ValidationError, ValueError):
+                    err_msg = make_ws_envelope(
+                        event="lounge.error",
+                        lounge_id=loungeId,
+                        payload={
+                            "code": "INVALID_PAYLOAD",
+                            "message": "Malformed Soundclash vote payload: battleId and trackId are required without extra fields.",
+                        },
+                    )
+                    await connection_manager.send_personal(websocket, err_msg)
+                    continue
+
+                session_maker = get_session_maker()
+                async with session_maker() as db:
+                    user_stmt = select(User).where(User.id == user_id)
+                    current_user = (await db.execute(user_stmt)).scalar_one_or_none()
+                    if current_user is None:
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": "UNAUTHORIZED", "message": "User not found."},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+                        continue
+
+                    try:
+                        await soundclash_service.vote_candidate_and_broadcast(
+                            db=db,
+                            lounge_id=loungeId,
+                            battle_id=sc_vote.battleId,
+                            current_user=current_user,
+                            track_id=sc_vote.trackId,
+                        )
+                    except AppException as exc:
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": exc.code, "message": exc.message},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+                    except Exception as exc:
+                        logger.error(
+                            f"Unexpected error processing WebSocket Soundclash vote in lounge '{loungeId}': {exc}",
+                            extra={"loungeId": loungeId, "userId": user_id, "error": str(exc)},
+                        )
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": "INTERNAL_ERROR", "message": "Failed to record Soundclash vote."},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+
+            elif event_name == "lounge.soundclash.open":
+                if not envelope_lounge_id:
+                    err_msg = make_ws_envelope(
+                        event="lounge.error",
+                        lounge_id=loungeId,
+                        payload={
+                            "code": "INVALID_PAYLOAD",
+                            "message": "Envelope 'loungeId' is required.",
+                        },
+                    )
+                    await connection_manager.send_personal(websocket, err_msg)
+                    continue
+
+                try:
+                    sc_open = LoungeSoundclashOpenCommandPayload(**payload)
+                except (ValidationError, ValueError):
+                    err_msg = make_ws_envelope(
+                        event="lounge.error",
+                        lounge_id=loungeId,
+                        payload={
+                            "code": "INVALID_PAYLOAD",
+                            "message": "Malformed Soundclash open payload: candidateTrackIds (optional list) and durationSeconds (5-300) without extra fields.",
+                        },
+                    )
+                    await connection_manager.send_personal(websocket, err_msg)
+                    continue
+
+                session_maker = get_session_maker()
+                async with session_maker() as db:
+                    # Re-load live User from DB and re-validate lounge-scoped Host/Co-DJ/Admin role (REQ-071)
+                    user_stmt = select(User).where(User.id == user_id)
+                    current_user = (await db.execute(user_stmt)).scalar_one_or_none()
+                    if current_user is None:
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": "UNAUTHORIZED", "message": "User not found."},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+                        continue
+
+                    try:
+                        await soundclash_service.open_battle_and_broadcast(
+                            db=db,
+                            lounge_id=loungeId,
+                            current_user=current_user,
+                            candidate_track_ids=sc_open.candidateTrackIds,
+                            duration_seconds=sc_open.durationSeconds,
+                        )
+                    except AppException as exc:
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": exc.code, "message": exc.message},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+                    except Exception as exc:
+                        logger.error(
+                            f"Unexpected error processing WebSocket Soundclash open in lounge '{loungeId}': {exc}",
+                            extra={"loungeId": loungeId, "userId": user_id, "error": str(exc)},
+                        )
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": "INTERNAL_ERROR", "message": "Failed to open Soundclash battle."},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+
+            elif event_name in ("lounge.soundclash.resolve", "lounge.soundclash.force_resolve"):
+                if not envelope_lounge_id:
+                    err_msg = make_ws_envelope(
+                        event="lounge.error",
+                        lounge_id=loungeId,
+                        payload={
+                            "code": "INVALID_PAYLOAD",
+                            "message": "Envelope 'loungeId' is required.",
+                        },
+                    )
+                    await connection_manager.send_personal(websocket, err_msg)
+                    continue
+
+                try:
+                    sc_resolve = LoungeSoundclashResolveCommandPayload(**payload)
+                except (ValidationError, ValueError):
+                    err_msg = make_ws_envelope(
+                        event="lounge.error",
+                        lounge_id=loungeId,
+                        payload={
+                            "code": "INVALID_PAYLOAD",
+                            "message": "Malformed Soundclash resolve payload: battleId and optional tieBreakTrackId without extra fields.",
+                        },
+                    )
+                    await connection_manager.send_personal(websocket, err_msg)
+                    continue
+
+                session_maker = get_session_maker()
+                async with session_maker() as db:
+                    # Re-load live User from DB and re-validate lounge-scoped Host/Co-DJ/Admin role (REQ-071)
+                    user_stmt = select(User).where(User.id == user_id)
+                    current_user = (await db.execute(user_stmt)).scalar_one_or_none()
+                    if current_user is None:
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": "UNAUTHORIZED", "message": "User not found."},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+                        continue
+
+                    try:
+                        await soundclash_service.resolve_battle_and_broadcast(
+                            db=db,
+                            lounge_id=loungeId,
+                            battle_id=sc_resolve.battleId,
+                            current_user=current_user,
+                            tie_break_track_id=sc_resolve.tieBreakTrackId,
+                        )
+                    except AppException as exc:
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": exc.code, "message": exc.message},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
+                    except Exception as exc:
+                        logger.error(
+                            f"Unexpected error processing WebSocket Soundclash resolve in lounge '{loungeId}': {exc}",
+                            extra={"loungeId": loungeId, "userId": user_id, "error": str(exc)},
+                        )
+                        err_msg = make_ws_envelope(
+                            event="lounge.error",
+                            lounge_id=loungeId,
+                            payload={"code": "INTERNAL_ERROR", "message": "Failed to resolve Soundclash battle."},
+                        )
+                        await connection_manager.send_personal(websocket, err_msg)
 
             else:
                 err_msg = make_ws_envelope(

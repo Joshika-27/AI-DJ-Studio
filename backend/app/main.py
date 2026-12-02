@@ -12,7 +12,9 @@ from fastapi.staticfiles import StaticFiles
 from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.lounges import router as lounges_router
+from app.api.v1.soundclash import router as soundclash_router
 from app.api.v1.tracks import router as tracks_router
+from app.services.soundclash_service import soundclash_service
 from app.websocket.batch_persistence import batch_persistence
 from app.websocket.gateway import router as ws_router
 from app.core.config import Settings, get_settings
@@ -48,8 +50,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def lifespan(app_inst: FastAPI):
         # Startup: Start background batch persistence worker (Module 8.5, REQ-056)
         batch_persistence.start()
+        # Recover any persisted open Soundclash battles and restore expiry timers (Module 12 Phase 2)
+        await soundclash_service.recover_open_battles_on_startup()
         yield
-        # Shutdown: Stop worker and cleanly drain in-memory queues (Module 8.5)
+        # Shutdown: Cancel/drain Soundclash expiry timers and stop batch persistence cleanly
+        await soundclash_service.shutdown_timers()
         await batch_persistence.stop()
 
     app = FastAPI(
@@ -120,11 +125,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         name="audio_assets",
     )
 
-    # 5. Register API v1 routers (Module 1: Health, Module 3: Auth & RBAC, Module 4: Tracks, Module 5/6: Lounges)
+    # 5. Register API v1 routers (Module 1: Health, Module 3: Auth & RBAC, Module 4: Tracks, Module 5/6: Lounges, Module 12: Soundclash)
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(tracks_router, prefix="/api/v1")
     app.include_router(lounges_router, prefix="/api/v1")
+    app.include_router(soundclash_router, prefix="/api/v1")
 
     # 6. Register WebSocket router (Module 8: Real-Time Queue & Presence Gateway)
     app.include_router(ws_router)

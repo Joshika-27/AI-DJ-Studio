@@ -584,9 +584,15 @@ async def get_lounge_detail(
     lounge_id: str,
 ) -> LoungeDetailResponse:
     """Fetch complete current state for a single DJ Lounge."""
+    from app.services.soundclash_service import soundclash_service
+
     lounge = await _load_lounge_with_relations(db, lounge_id)
     membership = await _reconstruct_lounge_membership(db, lounge)
     participants: List[LoungeParticipantSchema] = membership["participants"]
+    soundclash_snapshot = await soundclash_service.get_or_hydrate_soundclash_snapshot(
+        db=db,
+        lounge_id=lounge.id,
+    )
 
     return LoungeDetailResponse(
         loungeId=lounge.id,
@@ -598,13 +604,7 @@ async def get_lounge_detail(
         currentTrackId=lounge.current_track_id,
         nowPlaying=_build_now_playing_schema(lounge.current_track),
         nextUp=_build_queue_items(lounge),
-        soundclash={
-            "active": False,
-            "battleId": None,
-            "candidates": [],
-            "votes": {},
-            "closesAt": None,
-        },
+        soundclash=soundclash_snapshot,
         sentimentScore=sentiment_engine.get_room_sentiment(lounge.id).rolling_score,
         participants=participants,
         participantCount=len(participants),
@@ -641,11 +641,12 @@ async def join_lounge_by_invite_code(
             code="LOUNGE_NOT_FOUND",
         )
 
-    lock = _get_lounge_lock(lounge.id)
+    lounge_id = lounge.id
+    lock = _get_lounge_lock(lounge_id)
     async with lock:
         stmt_locked = (
             select(DJLounge)
-            .where(DJLounge.id == lounge.id)
+            .where(DJLounge.id == lounge_id)
             .options(
                 selectinload(DJLounge.current_track),
                 selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
@@ -721,8 +722,20 @@ async def join_lounge_by_invite_code(
             )
             db.add(join_event)
             await db.commit()
+        else:
+            # Release the read-only FOR UPDATE row lock before acquiring Soundclash/RoomState locks
+            # during snapshot hydration (prevents AB-BA deadlocks against Soundclash/queue writers).
+            if db.in_transaction():
+                await db.commit()
 
-        updated_lounge = await _load_lounge_with_relations(db, lounge.id)
+        from app.services.soundclash_service import soundclash_service
+
+        soundclash_snapshot = await soundclash_service.get_or_hydrate_soundclash_snapshot(
+            db=db,
+            lounge_id=lounge_id,
+        )
+
+        updated_lounge = await _load_lounge_with_relations(db, lounge_id)
         updated_membership = await _reconstruct_lounge_membership(
             db, updated_lounge
         )
@@ -746,13 +759,7 @@ async def join_lounge_by_invite_code(
         snapshot = LoungeSnapshotSchema(
             nowPlaying=_build_now_playing_schema(updated_lounge.current_track),
             nextUp=_build_queue_items(updated_lounge),
-            soundclash={
-                "active": False,
-                "battleId": None,
-                "candidates": [],
-                "votes": {},
-                "closesAt": None,
-            },
+            soundclash=soundclash_snapshot,
             sentimentScore=sentiment_engine.get_room_sentiment(updated_lounge.id).rolling_score,
             participants=participants,
             settings=_build_settings_schema(updated_lounge),

@@ -6,7 +6,7 @@ import re
 import time
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from app.core.security import sanitize_text_input
 
@@ -273,3 +273,114 @@ class LoungeHostStatusPayload(BaseModel):
     status: Literal["host_disconnected", "host_reconnected", "co_dj_promoted"]
     activeHostUserId: Optional[str] = None
     mutationsFrozen: bool = False
+
+
+# ==============================================================================
+# Soundclash Queue Battle WebSocket Payloads (Module 12 Phase 2 — REQ-065, REQ-066, REQ-071)
+# ==============================================================================
+
+
+class LoungeSoundclashOpenBroadcastPayload(BaseModel):
+    """Server-to-room payload for lounge.soundclash.open (PRD Section 7.3.4, REQ-065)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    battleId: str
+    candidateTrackIds: List[str]
+    closesAt: int  # Epoch milliseconds
+
+
+class LoungeSoundclashTallyBroadcastPayload(BaseModel):
+    """Server-to-room payload for lounge.soundclash.tally (API_DESIGN Section 2.3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    battleId: str
+    votes: Dict[str, int]
+
+
+class LoungeSoundclashResolvedBroadcastPayload(BaseModel):
+    """Server-to-room payload for lounge.soundclash.resolved (PRD Section 7.3.4, REQ-066)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    battleId: str
+    winningTrackId: str
+
+
+class LoungeSoundclashVotePayload(BaseModel):
+    """Client-to-server payload for lounge.soundclash.vote (API_DESIGN Section 2.3, REQ-022)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    battleId: str = Field(..., min_length=1, max_length=64)
+    trackId: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("battleId", "trackId")
+    @classmethod
+    def validate_identifiers(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Identifier must be a string.")
+        cleaned = value.strip()
+        if not cleaned or " " in cleaned or "/" in cleaned:
+            raise ValueError("Identifier must be a valid non-empty string.")
+        return cleaned
+
+
+class LoungeSoundclashOpenCommandPayload(BaseModel):
+    """Client-to-server privileged payload for lounge.soundclash.open (API_DESIGN Sec 2.1, REQ-071)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    candidateTrackIds: Optional[List[str]] = None
+    durationSeconds: StrictInt = Field(default=30, ge=5, le=300)
+
+    @field_validator("candidateTrackIds")
+    @classmethod
+    def validate_candidate_track_ids(cls, value: Any) -> Optional[List[str]]:
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise ValueError("candidateTrackIds must be a list of track IDs.")
+        cleaned: List[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("Each candidate track ID must be a string.")
+            tid = item.strip()
+            if not tid or " " in tid or "/" in tid:
+                raise ValueError("Each candidate track ID must be a valid non-empty string.")
+            cleaned.append(tid)
+        return cleaned
+
+
+class LoungeSoundclashResolveCommandPayload(BaseModel):
+    """Client-to-server privileged payload for lounge.soundclash.resolve / force_resolve (API_DESIGN Sec 2.1, REQ-071)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    battleId: str = Field(..., min_length=1, max_length=64)
+    tieBreakTrackId: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("battleId")
+    @classmethod
+    def validate_battle_id(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("battleId must be a string.")
+        cleaned = value.strip()
+        if not cleaned or " " in cleaned or "/" in cleaned:
+            raise ValueError("battleId must be a valid non-empty string.")
+        return cleaned
+
+    @field_validator("tieBreakTrackId")
+    @classmethod
+    def validate_tie_break(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("tieBreakTrackId must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if " " in cleaned or "/" in cleaned:
+            raise ValueError("tieBreakTrackId must be a valid track identifier.")
+        return cleaned
