@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.lounges import router as lounges_router
+from app.api.v1.recommendations import router as recommendations_router
 from app.api.v1.soundclash import router as soundclash_router
 from app.api.v1.tracks import router as tracks_router
 from app.services.soundclash_service import soundclash_service
@@ -125,12 +126,13 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         name="audio_assets",
     )
 
-    # 5. Register API v1 routers (Module 1: Health, Module 3: Auth & RBAC, Module 4: Tracks, Module 5/6: Lounges, Module 12: Soundclash)
+    # 5. Register API v1 routers (Module 1: Health, Module 3: Auth & RBAC, Module 4: Tracks, Module 5/6: Lounges, Module 12: Soundclash, Module 13: Recommendations)
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(tracks_router, prefix="/api/v1")
     app.include_router(lounges_router, prefix="/api/v1")
     app.include_router(soundclash_router, prefix="/api/v1")
+    app.include_router(recommendations_router, prefix="/api/v1")
 
     # 6. Register WebSocket router (Module 8: Real-Time Queue & Presence Gateway)
     app.include_router(ws_router)
