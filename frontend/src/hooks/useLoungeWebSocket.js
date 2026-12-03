@@ -15,10 +15,16 @@
  *     - lounge.sentiment.score (rolling 60s room sentiment updates)
  *     - lounge.host.status (host disconnect, mutation freeze, Co-DJ promotion)
  *     - lounge.ai.dj_announcement (AI DJ transition banter & grounded callouts)
+ *     - lounge.soundclash.open (live Soundclash battle launch & countdown)
+ *     - lounge.soundclash.tally (real-time deduplicated Soundclash vote counts)
+ *     - lounge.soundclash.resolved (battle resolution & winner notification)
  *     - lounge.sync.pong (client-server clock and roundtrip latency calculation)
  *     - lounge.error (structured domain/permission error notifications)
  * - Outbound action methods:
  *     - voteTrack(trackId)
+ *     - voteSoundclash(battleId, trackId)
+ *     - openSoundclash(candidateTrackIds, durationSeconds)
+ *     - resolveSoundclash(battleId, tieBreakTrackId)
  *     - sendChatMessage(body)
  *     - sendTyping(isTyping)
  *     - sendReaction(messageId, emoji, action)
@@ -45,6 +51,108 @@ export const DEFAULT_SENTIMENT_STATE = Object.freeze({
   trend: 'steady',
   updatedAt: null,
 });
+
+export const DEFAULT_SOUNDCLASH_STATE = Object.freeze({
+  active: false,
+  battleId: null,
+  candidates: [],
+  votes: {},
+  closesAt: null,
+});
+
+/**
+ * Normalizes Soundclash state from REST responses, WS snapshots, and `lounge.soundclash.open`
+ * into a single canonical shape: `{ active, battleId, candidates, votes, closesAt }`.
+ */
+export function normalizeSoundclashPayload(payload, prev = DEFAULT_SOUNDCLASH_STATE) {
+  if (!payload || typeof payload !== 'object') {
+    return { ...(prev || DEFAULT_SOUNDCLASH_STATE) };
+  }
+
+  const rawCandidates = Array.isArray(payload.candidates)
+    ? payload.candidates
+    : Array.isArray(payload.candidateTrackIds)
+    ? payload.candidateTrackIds
+    : null;
+
+  const candidates = [];
+  const seen = new Set();
+  if (rawCandidates) {
+    rawCandidates.forEach((item) => {
+      if (typeof item === 'string') {
+        const cleaned = item.trim();
+        if (cleaned && !seen.has(cleaned)) {
+          seen.add(cleaned);
+          candidates.push(cleaned);
+        }
+      }
+    });
+  } else if (payload.votes && typeof payload.votes === 'object') {
+    Object.keys(payload.votes).forEach((tid) => {
+      const cleaned = String(tid).trim();
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        candidates.push(cleaned);
+      }
+    });
+  }
+
+  const battleId =
+    typeof payload.battleId === 'string' && payload.battleId.trim()
+      ? payload.battleId.trim()
+      : null;
+
+  const active =
+    typeof payload.active === 'boolean'
+      ? payload.active
+      : payload.status === 'open'
+      ? true
+      : Boolean(battleId);
+
+  let closesAt = null;
+  if (typeof payload.closesAtMs === 'number' && Number.isFinite(payload.closesAtMs)) {
+    closesAt = Math.round(payload.closesAtMs);
+  } else if (typeof payload.closesAt === 'number' && Number.isFinite(payload.closesAt)) {
+    closesAt = Math.round(payload.closesAt);
+  } else if (typeof payload.closesAt === 'string' && payload.closesAt.trim()) {
+    const parsedMs = Date.parse(payload.closesAt);
+    if (Number.isFinite(parsedMs)) {
+      closesAt = Math.round(parsedMs);
+    }
+  }
+
+  const votes = {};
+  const rawVotes = payload.votes && typeof payload.votes === 'object' ? payload.votes : {};
+  candidates.forEach((tid) => {
+    const num = Number(rawVotes[tid]);
+    votes[tid] = Number.isFinite(num) && num >= 0 ? Math.round(num) : 0;
+  });
+  Object.entries(rawVotes).forEach(([tid, rawVal]) => {
+    const cleaned = String(tid).trim();
+    if (cleaned && !(cleaned in votes)) {
+      const num = Number(rawVal);
+      votes[cleaned] = Number.isFinite(num) && num >= 0 ? Math.round(num) : 0;
+    }
+  });
+
+  if (!active) {
+    return {
+      active: false,
+      battleId: null,
+      candidates,
+      votes: {},
+      closesAt: null,
+    };
+  }
+
+  return {
+    active: true,
+    battleId,
+    candidates,
+    votes,
+    closesAt,
+  };
+}
 
 const VALID_SENTIMENT_BUCKETS = new Set(['positive', 'neutral', 'negative']);
 
@@ -176,13 +284,10 @@ export function useLoungeWebSocket(loungeId, options = {}) {
   const [chatMessages, setChatMessages] = useState([]);
   const [aiAnnouncements, setAiAnnouncements] = useState([]);
   const [typingUsers, setTypingUsers] = useState([]);
-  const [soundclash, setSoundclash] = useState({
-    active: false,
-    battleId: null,
-    candidates: [],
-    votes: {},
-    closesAt: null,
-  });
+  const [soundclash, setSoundclash] = useState({ ...DEFAULT_SOUNDCLASH_STATE });
+  const [soundclashSynced, setSoundclashSynced] = useState(false);
+  const [lastResolvedBattle, setLastResolvedBattle] = useState(null);
+  const [lastQueueReason, setLastQueueReason] = useState(null);
   const [sentiment, setSentiment] = useState({ ...DEFAULT_SENTIMENT_STATE });
   const [hostStatus, setHostStatus] = useState({
     status: 'connected',
@@ -199,11 +304,17 @@ export function useLoungeWebSocket(loungeId, options = {}) {
   const reconnectDelayRef = useRef(RECONNECT_INITIAL_DELAY_MS);
   const typingTimeoutsRef = useRef(new Map());
   const queueVersionRef = useRef(0);
+  const soundclashRef = useRef(soundclash);
+  const resolvedBattleIdsRef = useRef(new Set());
 
-  // Keep queueVersionRef in sync
+  // Keep queueVersionRef & soundclashRef in sync
   useEffect(() => {
     queueVersionRef.current = queueVersion;
   }, [queueVersion]);
+
+  useEffect(() => {
+    soundclashRef.current = soundclash;
+  }, [soundclash]);
 
   // Clear typing users on expiry
   const addTypingUser = useCallback((user) => {
@@ -263,6 +374,70 @@ export function useLoungeWebSocket(loungeId, options = {}) {
         return false;
       }
       return sendEnvelope('lounge.queue.vote', { trackId });
+    },
+    [hostStatus.mutationsFrozen, sendEnvelope]
+  );
+
+  const voteSoundclash = useCallback(
+    (battleId, trackId) => {
+      if (!battleId || !trackId) {
+        return false;
+      }
+      if (hostStatus.mutationsFrozen) {
+        setLastError({
+          code: 'MUTATIONS_FROZEN',
+          message: 'Soundclash mutations are frozen while the Host is disconnected.',
+        });
+        return false;
+      }
+      return sendEnvelope('lounge.soundclash.vote', { battleId, trackId });
+    },
+    [hostStatus.mutationsFrozen, sendEnvelope]
+  );
+
+  const openSoundclash = useCallback(
+    (candidateTrackIds = null, durationSeconds = 30) => {
+      if (hostStatus.mutationsFrozen) {
+        setLastError({
+          code: 'MUTATIONS_FROZEN',
+          message: 'Soundclash mutations are frozen while the Host is disconnected.',
+        });
+        return false;
+      }
+      const coercedDuration = Math.round(Number(durationSeconds));
+      if (!Number.isFinite(coercedDuration) || coercedDuration < 5 || coercedDuration > 300) {
+        setLastError({
+          code: 'INVALID_DURATION',
+          message: 'Battle duration must be an integer between 5 and 300 seconds.',
+        });
+        return false;
+      }
+      const payload = { durationSeconds: coercedDuration };
+      if (Array.isArray(candidateTrackIds) && candidateTrackIds.length > 0) {
+        payload.candidateTrackIds = candidateTrackIds;
+      }
+      return sendEnvelope('lounge.soundclash.open', payload);
+    },
+    [hostStatus.mutationsFrozen, sendEnvelope]
+  );
+
+  const resolveSoundclash = useCallback(
+    (battleId, tieBreakTrackId = null) => {
+      if (!battleId) {
+        return false;
+      }
+      if (hostStatus.mutationsFrozen) {
+        setLastError({
+          code: 'MUTATIONS_FROZEN',
+          message: 'Soundclash mutations are frozen while the Host is disconnected.',
+        });
+        return false;
+      }
+      const payload = { battleId };
+      if (typeof tieBreakTrackId === 'string' && tieBreakTrackId.trim()) {
+        payload.tieBreakTrackId = tieBreakTrackId.trim();
+      }
+      return sendEnvelope('lounge.soundclash.resolve', payload);
     },
     [hostStatus.mutationsFrozen, sendEnvelope]
   );
@@ -382,7 +557,17 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             setAiAnnouncements(normalizedAnnouncements);
           }
           if (payload.soundclash) {
-            setSoundclash(payload.soundclash);
+            const normalizedSnapshotSc = normalizeSoundclashPayload(payload.soundclash);
+            setSoundclashSynced(true);
+            if (
+              normalizedSnapshotSc.active &&
+              normalizedSnapshotSc.battleId &&
+              resolvedBattleIdsRef.current.has(normalizedSnapshotSc.battleId)
+            ) {
+              setSoundclash({ ...DEFAULT_SOUNDCLASH_STATE });
+            } else {
+              setSoundclash(normalizedSnapshotSc);
+            }
           }
           if (payload.sentiment && typeof payload.sentiment === 'object') {
             const snapshotTs =
@@ -415,6 +600,9 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             }
             if (payload.nowPlaying !== undefined) {
               setNowPlaying(payload.nowPlaying);
+            }
+            if (typeof payload.reason === 'string' && payload.reason.trim()) {
+              setLastQueueReason(payload.reason.trim());
             }
           }
           break;
@@ -579,6 +767,101 @@ export function useLoungeWebSocket(loungeId, options = {}) {
             return next.length > MAX_AI_ANNOUNCEMENTS
               ? next.slice(-MAX_AI_ANNOUNCEMENTS)
               : next;
+          });
+          break;
+        }
+
+        case 'lounge.soundclash.open': {
+          const normalized = normalizeSoundclashPayload({
+            ...payload,
+            active: true,
+          });
+          if (normalized.battleId && resolvedBattleIdsRef.current.has(normalized.battleId)) {
+            break;
+          }
+          setSoundclashSynced(true);
+          setSoundclash(normalized);
+          setLastResolvedBattle(null);
+          setLastQueueReason(null);
+          break;
+        }
+
+        case 'lounge.soundclash.tally': {
+          const incomingBattleId =
+            typeof payload.battleId === 'string' && payload.battleId.trim()
+              ? payload.battleId.trim()
+              : null;
+          if (!incomingBattleId || resolvedBattleIdsRef.current.has(incomingBattleId)) {
+            break;
+          }
+          setSoundclashSynced(true);
+          setSoundclash((prev) => {
+            // Strictly update only an already-active matching battle so delayed tallies
+            // arriving after resolution can never resurrect a closed battle.
+            if (!prev.active || !prev.battleId || prev.battleId !== incomingBattleId) {
+              return prev;
+            }
+            const rawVotes =
+              payload.votes && typeof payload.votes === 'object' ? payload.votes : {};
+            const candidates =
+              prev.candidates.length > 0 ? prev.candidates : Object.keys(rawVotes);
+            const nextVotes = {};
+            candidates.forEach((tid) => {
+              const num = Number(rawVotes[tid]);
+              nextVotes[tid] =
+                Number.isFinite(num) && num >= 0 ? Math.round(num) : prev.votes[tid] ?? 0;
+            });
+            Object.entries(rawVotes).forEach(([tid, rawVal]) => {
+              if (!(tid in nextVotes)) {
+                const num = Number(rawVal);
+                nextVotes[tid] = Number.isFinite(num) && num >= 0 ? Math.round(num) : 0;
+              }
+            });
+            return {
+              ...prev,
+              votes: nextVotes,
+            };
+          });
+          break;
+        }
+
+        case 'lounge.soundclash.resolved': {
+          const resolvedBattleId =
+            typeof payload.battleId === 'string' && payload.battleId.trim()
+              ? payload.battleId.trim()
+              : null;
+          const winningTrackId =
+            typeof payload.winningTrackId === 'string' && payload.winningTrackId.trim()
+              ? payload.winningTrackId.trim()
+              : null;
+          const resolvedTs =
+            typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+              ? parsed.ts
+              : Date.now();
+          const currentBattle = soundclashRef.current;
+          const finalVotes =
+            currentBattle && currentBattle.battleId === resolvedBattleId && currentBattle.votes
+              ? { ...currentBattle.votes }
+              : {};
+
+          if (resolvedBattleId) {
+            resolvedBattleIdsRef.current.add(resolvedBattleId);
+          }
+          setSoundclashSynced(true);
+
+          if (resolvedBattleId && winningTrackId) {
+            setLastResolvedBattle({
+              battleId: resolvedBattleId,
+              winningTrackId,
+              votes: finalVotes,
+              resolvedAt: resolvedTs,
+            });
+          }
+          setSoundclash((prev) => {
+            if (prev.battleId && resolvedBattleId && prev.battleId !== resolvedBattleId) {
+              return prev;
+            }
+            return { ...DEFAULT_SOUNDCLASH_STATE };
           });
           break;
         }
@@ -752,6 +1035,11 @@ export function useLoungeWebSocket(loungeId, options = {}) {
     setAiAnnouncements([]);
     setChatMessages([]);
     setTypingUsers([]);
+    setSoundclash({ ...DEFAULT_SOUNDCLASH_STATE });
+    setSoundclashSynced(false);
+    resolvedBattleIdsRef.current.clear();
+    setLastResolvedBattle(null);
+    setLastQueueReason(null);
     setSentiment({ ...DEFAULT_SENTIMENT_STATE });
   }, [loungeId]);
 
@@ -794,9 +1082,15 @@ export function useLoungeWebSocket(loungeId, options = {}) {
     aiAnnouncements,
     typingUsers,
     soundclash,
+    soundclashSynced,
+    lastResolvedBattle,
+    lastQueueReason,
     sentiment,
     hostStatus,
     voteTrack,
+    voteSoundclash,
+    openSoundclash,
+    resolveSoundclash,
     sendChatMessage,
     sendTyping,
     sendReaction,

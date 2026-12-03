@@ -39,6 +39,7 @@ vi.mock('react', async () => {
 import {
   getWebSocketUrl,
   makeWsEnvelope,
+  normalizeSoundclashPayload,
   TERMINAL_CLOSE_CODES,
   useLoungeWebSocket,
 } from './useLoungeWebSocket';
@@ -1065,6 +1066,298 @@ describe('useLoungeWebSocket (Module 8.6A)', () => {
       expect(harness.result.chatMessages).toEqual([]);
       expect(harness.result.sentiment.rollingScore).toBe(0.5);
       expect(harness.result.sentiment.sampleSize).toBe(0);
+      harness.unmount();
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Module 12 Phase 3: Real-Time Soundclash Queue Battle Events & Actions
+  // --------------------------------------------------------------------------
+  describe('Soundclash Queue Battles (Module 12 — REQ-022, REQ-038, REQ-065, REQ-066)', () => {
+    it('normalizes Soundclash payloads across WS open, REST open, and snapshot formats', () => {
+      const fromWsOpen = normalizeSoundclashPayload({
+        battleId: 'bt_ws_1',
+        candidateTrackIds: ['t_2003', 't_2005'],
+        closesAt: 1733200030000,
+      });
+      expect(fromWsOpen).toEqual({
+        active: true,
+        battleId: 'bt_ws_1',
+        candidates: ['t_2003', 't_2005'],
+        votes: { t_2003: 0, t_2005: 0 },
+        closesAt: 1733200030000,
+      });
+
+      const fromRestOpen = normalizeSoundclashPayload({
+        battleId: 'bt_rest_2',
+        candidateTrackIds: ['t_2004', 't_2006'],
+        closesAt: '2026-12-03T10:00:30Z',
+        closesAtMs: 1796292030000,
+        votes: { t_2004: 2, t_2006: 1 },
+        status: 'open',
+      });
+      expect(fromRestOpen).toEqual({
+        active: true,
+        battleId: 'bt_rest_2',
+        candidates: ['t_2004', 't_2006'],
+        votes: { t_2004: 2, t_2006: 1 },
+        closesAt: 1796292030000,
+      });
+    });
+
+    it('handles soundclash.open, soundclash.tally, soundclash.resolved, queue reason, and lounge switch reset', () => {
+      const harness = createHookHarness((id) =>
+        useLoungeWebSocket(id, {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_sc',
+        })
+      );
+      harness.render('lounge_alpha');
+      const ws1 = MockWebSocket.instances[0];
+      ws1.simulateOpen();
+
+      // 1. Open battle broadcast (candidateTrackIds -> normalized candidates)
+      ws1.simulateMessage({
+        event: 'lounge.soundclash.open',
+        loungeId: 'lounge_alpha',
+        payload: {
+          battleId: 'bt_sc_10',
+          candidateTrackIds: ['t_2003', 't_2005'],
+          closesAt: 1733200030000,
+        },
+        ts: 1733200000000,
+      });
+      expect(harness.result.soundclash).toEqual({
+        active: true,
+        battleId: 'bt_sc_10',
+        candidates: ['t_2003', 't_2005'],
+        votes: { t_2003: 0, t_2005: 0 },
+        closesAt: 1733200030000,
+      });
+      expect(harness.result.lastResolvedBattle).toBeNull();
+
+      // 2. Live tally update
+      ws1.simulateMessage({
+        event: 'lounge.soundclash.tally',
+        loungeId: 'lounge_alpha',
+        payload: {
+          battleId: 'bt_sc_10',
+          votes: { t_2003: 1, t_2005: 3 },
+        },
+        ts: 1733200010000,
+      });
+      expect(harness.result.soundclash.votes).toEqual({ t_2003: 1, t_2005: 3 });
+
+      // Stale tally from another battle ID is ignored
+      ws1.simulateMessage({
+        event: 'lounge.soundclash.tally',
+        loungeId: 'lounge_alpha',
+        payload: {
+          battleId: 'bt_other_99',
+          votes: { t_9999: 10 },
+        },
+        ts: 1733200012000,
+      });
+      expect(harness.result.soundclash.battleId).toBe('bt_sc_10');
+      expect(harness.result.soundclash.votes).toEqual({ t_2003: 1, t_2005: 3 });
+
+      // 3. Battle resolved + queue update (reason='battle') + AI DJ announcement
+      ws1.simulateMessage({
+        event: 'lounge.soundclash.resolved',
+        loungeId: 'lounge_alpha',
+        payload: {
+          battleId: 'bt_sc_10',
+          winningTrackId: 't_2005',
+        },
+        ts: 1733200030000,
+      });
+      expect(harness.result.soundclash.active).toBe(false);
+      expect(harness.result.lastResolvedBattle).toEqual({
+        battleId: 'bt_sc_10',
+        winningTrackId: 't_2005',
+        votes: { t_2003: 1, t_2005: 3 },
+        resolvedAt: 1733200030000,
+      });
+
+      ws1.simulateMessage({
+        event: 'lounge.queue.update',
+        loungeId: 'lounge_alpha',
+        payload: {
+          version: 4,
+          reason: 'battle',
+          queue: [{ queueEntryId: 'qe_win', trackId: 't_2005', title: 'Midnight Pulse', voteCount: 0 }],
+        },
+        ts: 1733200030100,
+      });
+      expect(harness.result.lastQueueReason).toBe('battle');
+      expect(harness.result.queue[0].trackId).toBe('t_2005');
+
+      // 4. Switching lounges resets Soundclash state & lastResolvedBattle
+      harness.render('lounge_beta');
+      expect(harness.result.soundclash.active).toBe(false);
+      expect(harness.result.soundclashSynced).toBe(false);
+      expect(harness.result.lastResolvedBattle).toBeNull();
+      expect(harness.result.lastQueueReason).toBeNull();
+      harness.unmount();
+    });
+
+    it('prevents delayed tally or stale open/snapshot from resurrecting resolved battles and clears lastQueueReason on new battle open', () => {
+      const harness = createHookHarness((id) =>
+        useLoungeWebSocket(id, {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_sc_stale',
+        })
+      );
+      harness.render('lounge_alpha');
+      const ws = MockWebSocket.instances[0];
+      ws.simulateOpen();
+
+      // Open -> Resolve -> Queue update (reason='battle')
+      ws.simulateMessage({
+        event: 'lounge.soundclash.open',
+        loungeId: 'lounge_alpha',
+        payload: {
+          battleId: 'bt_race_1',
+          candidateTrackIds: ['t_2003', 't_2005'],
+          closesAt: 1733200030000,
+        },
+        ts: 1733200000000,
+      });
+      expect(harness.result.soundclashSynced).toBe(true);
+
+      ws.simulateMessage({
+        event: 'lounge.soundclash.resolved',
+        loungeId: 'lounge_alpha',
+        payload: { battleId: 'bt_race_1', winningTrackId: 't_2005' },
+        ts: 1733200030000,
+      });
+      expect(harness.result.soundclash.active).toBe(false);
+      expect(harness.result.soundclash.battleId).toBeNull();
+
+      ws.simulateMessage({
+        event: 'lounge.queue.update',
+        loungeId: 'lounge_alpha',
+        payload: { version: 5, reason: 'battle', queue: [] },
+        ts: 1733200030050,
+      });
+      expect(harness.result.lastQueueReason).toBe('battle');
+
+      // Delayed tally for already-resolved bt_race_1 MUST NOT resurrect it!
+      ws.simulateMessage({
+        event: 'lounge.soundclash.tally',
+        loungeId: 'lounge_alpha',
+        payload: { battleId: 'bt_race_1', votes: { t_2003: 2, t_2005: 5 } },
+        ts: 1733200030100,
+      });
+      expect(harness.result.soundclash.active).toBe(false);
+      expect(harness.result.soundclash.battleId).toBeNull();
+
+      // Unsolicited tally for an unknown battle while idle MUST NOT fabricate an active battle
+      ws.simulateMessage({
+        event: 'lounge.soundclash.tally',
+        loungeId: 'lounge_alpha',
+        payload: { battleId: 'bt_ghost_99', votes: { t_2003: 1 } },
+        ts: 1733200030200,
+      });
+      expect(harness.result.soundclash.active).toBe(false);
+      expect(harness.result.soundclash.battleId).toBeNull();
+
+      // Stale snapshot still referencing already-resolved bt_race_1 is ignored
+      ws.simulateMessage({
+        event: 'lounge.state.snapshot',
+        loungeId: 'lounge_alpha',
+        payload: {
+          soundclash: {
+            active: true,
+            battleId: 'bt_race_1',
+            candidates: ['t_2003', 't_2005'],
+            votes: { t_2003: 1, t_2005: 4 },
+            closesAt: 1733200030000,
+          },
+        },
+        ts: 1733200030300,
+      });
+      expect(harness.result.soundclash.active).toBe(false);
+
+      // Opening a brand-new battle clears lastQueueReason and lastResolvedBattle
+      ws.simulateMessage({
+        event: 'lounge.soundclash.open',
+        loungeId: 'lounge_alpha',
+        payload: {
+          battleId: 'bt_race_2',
+          candidateTrackIds: ['t_2004', 't_2006'],
+          closesAt: 1733200090000,
+        },
+        ts: 1733200040000,
+      });
+      expect(harness.result.soundclash.active).toBe(true);
+      expect(harness.result.soundclash.battleId).toBe('bt_race_2');
+      expect(harness.result.lastQueueReason).toBeNull();
+      expect(harness.result.lastResolvedBattle).toBeNull();
+
+      // Switching lounges resets soundclashSynced and resolvedBattleIds tracking
+      harness.render('lounge_beta');
+      expect(harness.result.soundclashSynced).toBe(false);
+      expect(harness.result.soundclash.active).toBe(false);
+      harness.unmount();
+    });
+
+    it('coerces durationSeconds to integer in openSoundclash and rejects invalid durations', () => {
+      const harness = createHookHarness(() =>
+        useLoungeWebSocket('lounge_alpha', {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_sc_open',
+        })
+      );
+      harness.render();
+      const ws = MockWebSocket.instances[0];
+      ws.simulateOpen();
+
+      const sentOk = harness.result.openSoundclash(['t_2003', 't_2005'], '45.4');
+      expect(sentOk).toBe(true);
+      const sent = JSON.parse(ws.sentMessages[ws.sentMessages.length - 1]);
+      expect(sent.event).toBe('lounge.soundclash.open');
+      expect(sent.payload).toEqual({
+        candidateTrackIds: ['t_2003', 't_2005'],
+        durationSeconds: 45,
+      });
+      expect(Number.isInteger(sent.payload.durationSeconds)).toBe(true);
+
+      const sentBad = harness.result.openSoundclash(['t_2003', 't_2005'], '2');
+      expect(sentBad).toBe(false);
+      expect(harness.result.lastError.code).toBe('INVALID_DURATION');
+      harness.unmount();
+    });
+
+    it('emits lounge.soundclash.vote envelopes and blocks votes when Host mutations are frozen', () => {
+      const harness = createHookHarness(() =>
+        useLoungeWebSocket('lounge_alpha', {
+          WebSocketClass: MockWebSocket,
+          tokenProvider: () => 'tok_sc_vote',
+        })
+      );
+      harness.render();
+      const ws = MockWebSocket.instances[0];
+      ws.simulateOpen();
+
+      const ok = harness.result.voteSoundclash('bt_vote_1', 't_2005');
+      expect(ok).toBe(true);
+      const sent = JSON.parse(ws.sentMessages[ws.sentMessages.length - 1]);
+      expect(sent.event).toBe('lounge.soundclash.vote');
+      expect(sent.loungeId).toBe('lounge_alpha');
+      expect(sent.payload).toEqual({ battleId: 'bt_vote_1', trackId: 't_2005' });
+
+      // Freeze mutations on host disconnect
+      ws.simulateMessage({
+        event: 'lounge.host.status',
+        loungeId: 'lounge_alpha',
+        payload: { status: 'host_disconnected', activeHostUserId: null, mutationsFrozen: true },
+        ts: Date.now(),
+      });
+
+      const blocked = harness.result.voteSoundclash('bt_vote_1', 't_2003');
+      expect(blocked).toBe(false);
+      expect(harness.result.lastError.code).toBe('MUTATIONS_FROZEN');
       harness.unmount();
     });
   });

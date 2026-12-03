@@ -5,16 +5,22 @@ import TransitionBanterFeed from '../components/aidj/TransitionBanterFeed';
 import LiveChatPanel from '../components/chat/LiveChatPanel';
 import SentimentMeter from '../components/chat/SentimentMeter';
 import HostModerationBar from '../components/lounge/HostModerationBar';
+import SoundclashArenaPanel from '../components/soundclash/SoundclashArenaPanel';
 import { useAuth } from '../context/AuthContext';
-import { useLoungeWebSocket } from '../hooks/useLoungeWebSocket';
+import {
+  DEFAULT_SOUNDCLASH_STATE,
+  normalizeSoundclashPayload,
+  useLoungeWebSocket,
+} from '../hooks/useLoungeWebSocket';
 
 export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLounge = null }) {
   const { user } = useAuth();
   const [lounge, setLounge] = useState(initialLounge);
+  const [catalogTracks, setCatalogTracks] = useState([]);
   const [loading, setLoading] = useState(!initialLounge);
   const [error, setError] = useState(null);
 
-  // Real-time WebSocket connection hook (Module 8.6B, 10, 11 — single shared connection)
+  // Real-time WebSocket connection hook (Module 8.6B, 10, 11, 12 — single shared connection)
   const {
     connectionStatus,
     latencyMs,
@@ -25,9 +31,14 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
     chatMessages = [],
     aiAnnouncements = [],
     typingUsers = [],
+    soundclash: wsSoundclash = null,
+    soundclashSynced = false,
+    lastResolvedBattle = null,
+    lastQueueReason = null,
     sentiment,
     hostStatus,
     voteTrack,
+    voteSoundclash = null,
     sendChatMessage,
     sendTyping,
     sendReaction,
@@ -57,6 +68,27 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
     fetchLoungeDetail();
   }, [fetchLoungeDetail]);
 
+  // Non-blocking catalog track load so Soundclash candidate picker & battle banter resolve metadata
+  useEffect(() => {
+    if (!loungeId) {
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await httpClient.get('/api/v1/tracks');
+        if (!cancelled && Array.isArray(data?.tracks)) {
+          setCatalogTracks(data.tracks);
+        }
+      } catch {
+        // Keep War Room functional with queue/nowPlaying metadata if catalog fetch fails
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [loungeId]);
+
   if (!loungeId) {
     return (
       <div className="card">
@@ -79,6 +111,33 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
   // Authoritative real-time state derived from WebSocket with REST fallback
   const effectiveNowPlaying = wsNowPlaying !== null ? wsNowPlaying : lounge?.nowPlaying;
   const effectiveQueue = wsQueue.length > 0 || queueVersion > 0 ? wsQueue : lounge?.nextUp || [];
+  const effectiveSoundclash = (() => {
+    // Once WebSocket has synchronized Soundclash state (snapshot or live event), WS is strictly
+    // authoritative so stale REST detail responses can never resurrect an expired/resolved battle.
+    if (soundclashSynced) {
+      return wsSoundclash
+        ? normalizeSoundclashPayload(wsSoundclash)
+        : { ...DEFAULT_SOUNDCLASH_STATE };
+    }
+    if (wsSoundclash && wsSoundclash.active) {
+      return normalizeSoundclashPayload(wsSoundclash);
+    }
+    if (wsSoundclash && Array.isArray(wsSoundclash.candidates) && wsSoundclash.candidates.length > 0) {
+      return normalizeSoundclashPayload(wsSoundclash);
+    }
+    if (lounge?.soundclash) {
+      const restSc = normalizeSoundclashPayload(lounge.soundclash);
+      if (
+        lastResolvedBattle &&
+        restSc.battleId &&
+        restSc.battleId === lastResolvedBattle.battleId
+      ) {
+        return { ...DEFAULT_SOUNDCLASH_STATE };
+      }
+      return restSc;
+    }
+    return wsSoundclash ? normalizeSoundclashPayload(wsSoundclash) : { ...DEFAULT_SOUNDCLASH_STATE };
+  })();
   const isMutationsFrozen = hostStatus?.mutationsFrozen || hostStatus?.status === 'host_disconnected';
   const isVotingDisabled = isMutationsFrozen || connectionStatus !== 'connected';
   const isCurrentUserMuted = Boolean(
@@ -87,17 +146,21 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
         (lounge?.participants || []).some((p) => p.userId === user.id && p.isMuted))
   );
 
-  // Lightweight track lookup map and ordered track list (preferring live WS state)
+  // Lightweight track lookup map and ordered track list (preferring live WS state, enriched with catalog)
   const trackLookup = {};
   const availableTracks = [];
-  [effectiveNowPlaying, ...effectiveQueue, lounge?.nowPlaying, ...(lounge?.nextUp || [])].forEach(
-    (track) => {
-      if (track && track.trackId && !trackLookup[track.trackId]) {
-        trackLookup[track.trackId] = track;
-        availableTracks.push(track);
-      }
+  [
+    effectiveNowPlaying,
+    ...effectiveQueue,
+    lounge?.nowPlaying,
+    ...(lounge?.nextUp || []),
+    ...catalogTracks,
+  ].forEach((track) => {
+    if (track && track.trackId && !trackLookup[track.trackId]) {
+      trackLookup[track.trackId] = track;
+      availableTracks.push(track);
     }
-  );
+  });
 
   return (
     <div>
@@ -371,6 +434,13 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }} data-testid="queue-items-list">
                   {effectiveQueue.map((track, idx) => {
                     const trackId = track.trackId || track.queueEntryId;
+                    const isSoundclashWinnerSlot =
+                      idx === 0 &&
+                      Boolean(
+                        (lastResolvedBattle?.winningTrackId &&
+                          track.trackId === lastResolvedBattle.winningTrackId) ||
+                          lastQueueReason === 'battle'
+                      );
                     return (
                       <div
                         key={track.queueEntryId || trackId}
@@ -380,19 +450,24 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
                           alignItems: 'center',
                           padding: '0.6rem 0.85rem',
                           borderRadius: '8px',
-                          background: 'var(--bg-secondary)',
-                          border: '1px solid var(--border-subtle)',
+                          background: isSoundclashWinnerSlot
+                            ? 'rgba(30, 215, 96, 0.08)'
+                            : 'var(--bg-secondary)',
+                          border: isSoundclashWinnerSlot
+                            ? '1px solid rgba(30, 215, 96, 0.55)'
+                            : '1px solid var(--border-subtle)',
                           gap: '0.5rem',
                         }}
                         data-testid={`queue-item-${trackId}`}
                       >
                         <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                             <span
                               style={{
                                 fontFamily: 'monospace',
                                 fontSize: '0.8rem',
-                                color: 'var(--text-secondary)',
+                                color: isSoundclashWinnerSlot ? '#1ED760' : 'var(--text-secondary)',
+                                fontWeight: isSoundclashWinnerSlot ? 700 : 400,
                               }}
                             >
                               #{idx + 1}
@@ -407,6 +482,21 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
                             >
                               {track.title}
                             </strong>
+                            {isSoundclashWinnerSlot && (
+                              <span
+                                className="pill"
+                                style={{
+                                  fontSize: '0.68rem',
+                                  padding: '0.1rem 0.45rem',
+                                  color: '#1ED760',
+                                  background: 'rgba(30, 215, 96, 0.14)',
+                                  borderColor: 'rgba(30, 215, 96, 0.45)',
+                                }}
+                                data-testid="queue-soundclash-winner-badge"
+                              >
+                                🏆 SOUNDCLASH WINNER
+                              </span>
+                            )}
                           </div>
                           <div
                             style={{
@@ -459,7 +549,25 @@ export default function LoungeWarRoomPage({ loungeId, onBackToLobby, initialLoun
               )}
             </div>
 
-            {/* Card 3: AI DJ Transition Banter Feed (Module 10 Frontend Slice A) */}
+            {/* Card 3: Soundclash Queue Battle Arena (Module 12 Frontend Phase 3) */}
+            <SoundclashArenaPanel
+              loungeId={lounge.loungeId || loungeId}
+              lounge={lounge}
+              currentUser={user}
+              soundclash={effectiveSoundclash}
+              lastResolvedBattle={lastResolvedBattle}
+              nowPlaying={effectiveNowPlaying}
+              catalogTracks={availableTracks}
+              trackLookup={trackLookup}
+              connectionStatus={connectionStatus}
+              isMutationsFrozen={isMutationsFrozen}
+              wsError={wsError}
+              onVoteSoundclash={voteSoundclash}
+              onBattleActionComplete={fetchLoungeDetail}
+              onReconnect={reconnectWebSocket}
+            />
+
+            {/* Card 4: AI DJ Transition Banter Feed (Module 10 Frontend Slice A) */}
             <TransitionBanterFeed
               announcements={aiAnnouncements}
               connectionStatus={connectionStatus}

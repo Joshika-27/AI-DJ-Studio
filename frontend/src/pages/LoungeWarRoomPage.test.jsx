@@ -78,9 +78,13 @@ import httpClient from '../api/httpClient';
 // Mock useLoungeWebSocket
 let mockWsState = {};
 
-vi.mock('../hooks/useLoungeWebSocket', () => ({
-  useLoungeWebSocket: () => mockWsState,
-}));
+vi.mock('../hooks/useLoungeWebSocket', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    useLoungeWebSocket: () => mockWsState,
+  };
+});
 
 describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B — REQ-020, REQ-021, REQ-029, REQ-060, REQ-061)', () => {
   beforeEach(() => {
@@ -491,5 +495,130 @@ describe('LoungeWarRoomPage Realtime Queue & WebSocket Integration (Module 8.6B 
     expect(html).toContain('data-sentiment="neutral"');
     expect(html).toContain('data-testid="chat-sentiment-badge-msg_w3"');
     expect(html).toContain('data-sentiment="negative"');
+  });
+
+  it('renders live Soundclash battle arena, highlights resolved winner in Next Up #1, and shows winner AI DJ announcement (Module 12 Phase 3)', () => {
+    // 1. Active battle state via shared WebSocket hook
+    mockWsState.soundclash = {
+      active: true,
+      battleId: 'bt_war_77',
+      candidates: ['t_2002', 't_2005'],
+      votes: { t_2002: 1, t_2005: 4 },
+      closesAt: Date.now() + 20000,
+    };
+
+    const activeHtml = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+    expect(activeHtml).toContain('data-testid="soundclash-arena-panel"');
+    expect(activeHtml).toContain('● BATTLE LIVE');
+    expect(activeHtml).toContain('bt_war_77');
+    expect(activeHtml).toContain('5 votes cast');
+    expect(activeHtml).toContain('data-testid="btn-soundclash-vote-t_2002"');
+    expect(activeHtml).toContain('data-testid="btn-soundclash-vote-t_2005"');
+    expect(activeHtml).toContain('Resolve Battle Now');
+
+    // 2. Post-resolution state: winner spliced to Next Up slot #1 + winner banner + AI DJ banter
+    mockWsState.soundclash = {
+      active: false,
+      battleId: null,
+      candidates: [],
+      votes: {},
+      closesAt: null,
+    };
+    mockWsState.lastResolvedBattle = {
+      battleId: 'bt_war_77',
+      winningTrackId: 't_2005',
+      votes: { t_2002: 1, t_2005: 4 },
+      resolvedAt: 1733200030000,
+    };
+    mockWsState.lastQueueReason = 'battle';
+    mockWsState.queue = [
+      {
+        queueEntryId: 'qe_win_1',
+        trackId: 't_2005',
+        title: 'Midnight Pulse',
+        artist: 'Vortex',
+        bpm: 130,
+        camelotKey: '9B',
+        energy: 0.92,
+        voteCount: 0,
+      },
+      {
+        queueEntryId: 'qe_99',
+        trackId: 't_2002',
+        title: 'Neon Odyssey',
+        artist: 'Hyperion',
+        bpm: 126,
+        camelotKey: '9B',
+        energy: 0.88,
+        voteCount: 4,
+      },
+    ];
+    mockWsState.aiAnnouncements = [
+      {
+        id: 'ai_sc_win',
+        text: "Soundclash decided: 'Midnight Pulse' by Vortex takes it with 4 votes — spliced into Next Up slot 1.",
+        relatedTrackId: 't_2005',
+        sourceEvents: ['ev_2005_1'],
+        ts: 1733200030500,
+      },
+    ];
+
+    const resolvedHtml = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={mockLoungeDetail}
+      />
+    );
+    expect(resolvedHtml).toContain('data-testid="soundclash-winner-banner"');
+    expect(resolvedHtml).toContain('🏆 SOUNDCLASH WINNER');
+    expect(resolvedHtml).toContain('data-testid="queue-soundclash-winner-badge"');
+    expect(resolvedHtml).toContain('Midnight Pulse');
+    expect(resolvedHtml).toContain('spliced into Next Up slot 1');
+    expect(resolvedHtml).toContain('ev_2005_1');
+  });
+
+  it('prefers authoritative WebSocket snapshot (soundclashSynced=true) over stale REST soundclash state', () => {
+    const staleRestLounge = {
+      ...mockLoungeDetail,
+      soundclash: {
+        active: true,
+        battleId: 'bt_stale_rest_99',
+        candidates: ['t_2002', 't_2005'],
+        votes: { t_2002: 2, t_2005: 1 },
+        closesAt: Date.now() + 25000,
+      },
+    };
+
+    // WS authoritatively reports no active battle (e.g., battle expired between REST detail and WS connect)
+    mockWsState.soundclashSynced = true;
+    mockWsState.soundclash = {
+      active: false,
+      battleId: null,
+      candidates: [],
+      votes: {},
+      closesAt: null,
+    };
+    mockWsState.lastResolvedBattle = null;
+    mockWsState.lastQueueReason = null;
+
+    const html = renderToStaticMarkup(
+      <LoungeWarRoomPage
+        loungeId="lounge_test_888"
+        onBackToLobby={() => {}}
+        initialLounge={staleRestLounge}
+      />
+    );
+
+    expect(html).not.toContain('bt_stale_rest_99');
+    expect(html).not.toContain('● BATTLE LIVE');
+    expect(html).toContain('● STANDBY');
+    expect(html).not.toContain('data-testid="queue-soundclash-winner-badge"');
   });
 });
