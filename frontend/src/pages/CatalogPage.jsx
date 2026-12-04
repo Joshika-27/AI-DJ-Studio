@@ -1,5 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import httpClient, { resolveAssetUrl } from '../api/httpClient';
+import RecommendationRail, {
+  buildRecommendationInteractionPayload,
+} from '../components/dashboard/RecommendationRail';
+import { useAuth } from '../context/AuthContext';
 
 const CAMELOT_KEYS = [
   '1A', '2A', '3A', '4A', '5A', '6A', '7A', '8A', '9A', '10A', '11A', '12A',
@@ -7,7 +11,11 @@ const CAMELOT_KEYS = [
 ];
 
 export default function CatalogPage() {
+  const { user } = useAuth();
+  const activeUserId = user?.id || null;
+
   const [tracks, setTracks] = useState([]);
+  const [catalogMetaById, setCatalogMetaById] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -19,7 +27,40 @@ export default function CatalogPage() {
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState(null);
 
+  const [recRefreshTrigger, setRecRefreshTrigger] = useState(0);
+  const [interactionBusyTrackId, setInteractionBusyTrackId] = useState(null);
+  const [interactionFeedback, setInteractionFeedback] = useState(null);
+  const [interactionError, setInteractionError] = useState(null);
+  const [likedTrackIds, setLikedTrackIds] = useState({});
+
+  const isMountedRef = useRef(true);
+  const tracksSeqRef = useRef(0);
+  const profileSeqRef = useRef(0);
+  const inFlightInteractionRef = useRef(null);
+  const activeUserIdRef = useRef(activeUserId);
+  activeUserIdRef.current = activeUserId;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      tracksSeqRef.current += 1;
+      profileSeqRef.current += 1;
+      inFlightInteractionRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    inFlightInteractionRef.current = null;
+    setInteractionBusyTrackId(null);
+    setInteractionFeedback(null);
+    setInteractionError(null);
+    setLikedTrackIds({});
+  }, [activeUserId]);
+
   const fetchTracks = useCallback(async () => {
+    const seq = tracksSeqRef.current + 1;
+    tracksSeqRef.current = seq;
     setLoading(true);
     setError(null);
     try {
@@ -36,12 +77,32 @@ export default function CatalogPage() {
       const query = params.toString();
       const path = query ? `/api/v1/tracks?${query}` : '/api/v1/tracks';
       const data = await httpClient.get(path);
-      setTracks(Array.isArray(data?.tracks) ? data.tracks : []);
+      if (!isMountedRef.current || tracksSeqRef.current !== seq) {
+        return;
+      }
+      const loaded = Array.isArray(data?.tracks) ? data.tracks : [];
+      setTracks(loaded);
+      if (loaded.length > 0) {
+        setCatalogMetaById((prev) => {
+          const next = { ...prev };
+          for (const tr of loaded) {
+            if (tr && tr.trackId) {
+              next[tr.trackId] = tr;
+            }
+          }
+          return next;
+        });
+      }
     } catch (err) {
+      if (!isMountedRef.current || tracksSeqRef.current !== seq) {
+        return;
+      }
       setError(err.message || 'Failed to load track catalog.');
       setTracks([]);
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && tracksSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [filterKey, minBpm, maxBpm]);
 
@@ -49,16 +110,76 @@ export default function CatalogPage() {
     fetchTracks();
   }, [fetchTracks]);
 
+  const handleCatalogInteraction = async (track, action) => {
+    if (!track?.trackId || inFlightInteractionRef.current !== null) {
+      return;
+    }
+    const submitUserId = activeUserIdRef.current;
+    const actionToken = Symbol(`${submitUserId || 'anon'}:${action}:${track.trackId}`);
+    inFlightInteractionRef.current = actionToken;
+    setInteractionBusyTrackId(track.trackId);
+    setInteractionError(null);
+    setInteractionFeedback(null);
+
+    try {
+      const payload = buildRecommendationInteractionPayload({
+        trackId: track.trackId,
+        action,
+        durationSeconds: track.durationSeconds,
+      });
+      await httpClient.post('/api/v1/interactions', payload);
+      if (!isMountedRef.current || activeUserIdRef.current !== submitUserId) {
+        return;
+      }
+      if (action === 'like') {
+        setLikedTrackIds((prev) => ({ ...prev, [track.trackId]: true }));
+        setInteractionFeedback(`Liked "${track.title}" — updating recommendations.`);
+      } else {
+        setInteractionFeedback(`Completed preview of "${track.title}" — updating recommendations.`);
+      }
+      setRecRefreshTrigger((c) => c + 1);
+    } catch (err) {
+      if (!isMountedRef.current || activeUserIdRef.current !== submitUserId) {
+        return;
+      }
+      setInteractionError(err?.message || `Failed to record ${action} interaction.`);
+    } finally {
+      if (inFlightInteractionRef.current === actionToken) {
+        inFlightInteractionRef.current = null;
+      }
+      if (isMountedRef.current && activeUserIdRef.current === submitUserId) {
+        setInteractionBusyTrackId(null);
+      }
+    }
+  };
+
+  const handleRailInteractionRecorded = useCallback(({ action, trackId }) => {
+    if (!isMountedRef.current || action !== 'like' || !trackId) {
+      return;
+    }
+    setLikedTrackIds((prev) => (prev[trackId] ? prev : { ...prev, [trackId]: true }));
+  }, []);
+
   const handleOpenAcousticProfile = async (trackId) => {
+    const seq = profileSeqRef.current + 1;
+    profileSeqRef.current = seq;
     setProfileLoading(true);
     setProfileError(null);
     try {
       const profile = await httpClient.get(`/api/v1/tracks/${trackId}/acoustic-profile`);
+      if (!isMountedRef.current || profileSeqRef.current !== seq) {
+        return;
+      }
       setSelectedProfile(profile);
     } catch (err) {
+      if (!isMountedRef.current || profileSeqRef.current !== seq) {
+        return;
+      }
       setProfileError(err.message || 'Failed to fetch track acoustic profile.');
     } finally {
-      setProfileLoading(false);
+      if (isMountedRef.current && profileSeqRef.current === seq) {
+        setProfileLoading(false);
+      }
     }
   };
 
@@ -161,6 +282,14 @@ export default function CatalogPage() {
         </div>
       </div>
 
+      <RecommendationRail
+        limit={5}
+        refreshTrigger={recRefreshTrigger}
+        tracksById={catalogMetaById}
+        onInspectTrack={handleOpenAcousticProfile}
+        onInteractionRecorded={handleRailInteractionRecorded}
+      />
+
       {error && (
         <div className="alert-banner alert-error" role="alert">
           {error}
@@ -170,6 +299,26 @@ export default function CatalogPage() {
       {profileError && (
         <div className="alert-banner alert-error" role="alert">
           {profileError}
+        </div>
+      )}
+
+      {interactionFeedback && (
+        <div
+          className="alert-banner alert-success"
+          role="status"
+          data-testid="catalog-interaction-feedback"
+        >
+          {interactionFeedback}
+        </div>
+      )}
+
+      {interactionError && (
+        <div
+          className="alert-banner alert-error"
+          role="alert"
+          data-testid="catalog-interaction-error"
+        >
+          {interactionError}
         </div>
       )}
 
@@ -277,6 +426,7 @@ export default function CatalogPage() {
                     controls
                     preload="none"
                     src={audioUrl}
+                    onEnded={() => handleCatalogInteraction(track, 'play')}
                     style={{ width: '100%', height: '34px' }}
                   >
                     Your browser does not support HTML5 audio preview.
@@ -289,20 +439,38 @@ export default function CatalogPage() {
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
+                    gap: '0.5rem',
+                    flexWrap: 'wrap',
                   }}
                 >
                   <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
                     {Array.isArray(track.timeline) ? track.timeline.length : 0} RAG timeline event(s)
                   </span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    style={{ fontSize: '0.8rem', padding: '0.4rem 0.75rem' }}
-                    onClick={() => handleOpenAcousticProfile(track.trackId)}
-                    disabled={profileLoading}
-                  >
-                    Inspect RAG Timeline
-                  </button>
+                  <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className={`btn ${likedTrackIds[track.trackId] ? 'btn-primary' : 'btn-secondary'}`}
+                      data-testid={`catalog-like-${track.trackId}`}
+                      style={{ fontSize: '0.8rem', padding: '0.4rem 0.7rem' }}
+                      onClick={() => handleCatalogInteraction(track, 'like')}
+                      disabled={Boolean(interactionBusyTrackId)}
+                    >
+                      {interactionBusyTrackId === track.trackId
+                        ? 'Saving...'
+                        : likedTrackIds[track.trackId]
+                          ? 'Liked'
+                          : 'Like'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ fontSize: '0.8rem', padding: '0.4rem 0.75rem' }}
+                      onClick={() => handleOpenAcousticProfile(track.trackId)}
+                      disabled={profileLoading}
+                    >
+                      Inspect RAG Timeline
+                    </button>
+                  </div>
                 </div>
               </div>
             );
