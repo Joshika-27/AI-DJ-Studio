@@ -1,17 +1,47 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AuthProvider, SEEDED_ROLE_ACCOUNTS, useAuth } from './context/AuthContext';
 import AdminUploadPage from './pages/AdminUploadPage';
 import CatalogPage from './pages/CatalogPage';
+import DashboardPage from './pages/DashboardPage';
 import LoginPage from './pages/LoginPage';
 import LoungeLobbyPage from './pages/LoungeLobbyPage';
 import LoungeWarRoomPage from './pages/LoungeWarRoomPage';
 
-function AuthenticatedShell() {
+export function AuthenticatedShell() {
   const { user, isAuthenticated, isLoading, logout, switchDemoAccount } = useAuth();
-  const [activeTab, setActiveTab] = useState('catalog'); // 'catalog' | 'lobby' | 'warroom' | 'admin'
-  const [activeLoungeId, setActiveLoungeId] = useState(null);
+  const currentUserId = user?.id || null;
+  const [navState, setNavState] = useState({
+    userId: currentUserId,
+    activeTab: 'catalog', // 'catalog' | 'dashboard' | 'lobby' | 'warroom' | 'admin'
+    activeLoungeId: null,
+  });
   const [demoSeedPassword, setDemoSeedPassword] = useState('');
   const [switcherMessage, setSwitcherMessage] = useState(null);
+
+  // H1: Immediately isolate navigation & active lounge on account switch or sign-out.
+  // Gating during render ensures the previous user's LoungeWarRoomPage unmounts on the
+  // very first render after user?.id changes (closing its WebSocket), and the effect
+  // synchronizes stored navState to the new user.
+  const isSameUser = navState.userId === currentUserId;
+  const activeTab = isSameUser ? navState.activeTab : 'catalog';
+  const activeLoungeId = isSameUser ? navState.activeLoungeId : null;
+
+  useEffect(() => {
+    setNavState({
+      userId: currentUserId,
+      activeTab: 'catalog',
+      activeLoungeId: null,
+    });
+    setSwitcherMessage(null);
+  }, [currentUserId]);
+
+  const setActiveTab = (tab) => {
+    setNavState((prev) => ({
+      userId: currentUserId,
+      activeTab: tab,
+      activeLoungeId: prev.userId === currentUserId ? prev.activeLoungeId : null,
+    }));
+  };
 
   if (isLoading) {
     return (
@@ -47,8 +77,11 @@ function AuthenticatedShell() {
   }
 
   const handleEnterLounge = (loungeId) => {
-    setActiveLoungeId(loungeId);
-    setActiveTab('warroom');
+    setNavState({
+      userId: currentUserId,
+      activeTab: 'warroom',
+      activeLoungeId: loungeId,
+    });
   };
 
   const handleQuickRoleSwitch = async (targetEmail) => {
@@ -80,6 +113,13 @@ function AuthenticatedShell() {
             onClick={() => setActiveTab('catalog')}
           >
             Track Catalog
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${activeTab === 'dashboard' ? 'active' : ''}`}
+            onClick={() => setActiveTab('dashboard')}
+          >
+            Dashboard
           </button>
           <button
             type="button"
@@ -159,11 +199,15 @@ function AuthenticatedShell() {
         )}
 
         {activeTab === 'catalog' && <CatalogPage />}
+        {activeTab === 'dashboard' && (
+          <DashboardPage key={user.id} onEnterLounge={handleEnterLounge} />
+        )}
         {activeTab === 'lobby' && (
           <LoungeLobbyPage onEnterLounge={handleEnterLounge} />
         )}
-        {activeTab === 'warroom' && (
+        {activeTab === 'warroom' && activeLoungeId && (
           <LoungeWarRoomPage
+            key={`${user.id}:${activeLoungeId}`}
             loungeId={activeLoungeId}
             onBackToLobby={() => setActiveTab('lobby')}
           />
