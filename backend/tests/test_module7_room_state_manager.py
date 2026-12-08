@@ -507,3 +507,108 @@ async def test_case_8_ordinary_votes_do_not_unnecessarily_update_every_queue_ent
 
         # Verify exactly 1 QueueEntry update was executed (only the target track!)
         assert len(queue_updates) == 1
+
+
+@pytest.mark.asyncio
+async def test_case_9_concurrent_tied_votes_match_rest_snapshot_and_ws_order(
+    state_mgr_db_engine: AsyncEngine,
+    test_lounge_id: str,
+):
+    """Module 15 Phase 2 Regression: Concurrent votes reaching equal vote counts must keep
+    RoomState.next_up (WS broadcast) and GET /api/v1/lounges/{id} (_build_queue_items) 100% identical."""
+    from app.models.user import User
+    from app.schemas.queue import QueueAddRequest, QueueVoteRequest
+    from app.services.lounge_service import (
+        add_track_to_lounge_queue,
+        get_lounge_detail,
+        vote_track_in_lounge_queue,
+    )
+
+    session_maker = create_session_maker(state_mgr_db_engine)
+    queued_tracks = ["t_2003", "t_2005", "t_2007", "t_2002", "t_2009"]
+
+    async with session_maker() as session:
+        host = (await session.execute(select(User).where(User.id == "u_501"))).scalar_one()
+        for tid in queued_tracks:
+            await add_track_to_lounge_queue(
+                session, test_lounge_id, host, QueueAddRequest(trackId=tid)
+            )
+
+    async def _vote_in_own_session(tid: str):
+        async with session_maker() as session:
+            host = (await session.execute(select(User).where(User.id == "u_501"))).scalar_one()
+            return await vote_track_in_lounge_queue(
+                session, test_lounge_id, host, QueueVoteRequest(trackId=tid)
+            )
+
+    # 20 sequential votes (4 per track) + 15 concurrent votes (3 per track) -> all 5 tied at 7 votes
+    for i in range(20):
+        await _vote_in_own_session(queued_tracks[i % len(queued_tracks)])
+
+    await asyncio.gather(
+        *[_vote_in_own_session(queued_tracks[i % len(queued_tracks)]) for i in range(15)]
+    )
+
+    async with session_maker() as session:
+        room = await room_state_manager.get_or_hydrate_room(session, test_lounge_id)
+        detail_1 = await get_lounge_detail(session, test_lounge_id)
+        detail_2 = await get_lounge_detail(session, test_lounge_id)
+        rehydrated = await room_state_manager.get_or_hydrate_room(
+            session, test_lounge_id, force_refresh=True
+        )
+
+    ws_order = [e.track_id for e in room.next_up]
+    rest_order_1 = [e.trackId for e in detail_1.nextUp]
+    rest_order_2 = [e.trackId for e in detail_2.nextUp]
+    rehydrated_order = [e.track_id for e in rehydrated.next_up]
+
+    # All 5 tracks must have exact vote_count == 7 (zero lost concurrent votes)
+    assert [e.vote_count for e in room.next_up] == [7, 7, 7, 7, 7]
+    assert [e.voteCount for e in detail_1.nextUp] == [7, 7, 7, 7, 7]
+
+    # Strictly increasing sparse positions in both memory and DB
+    ws_positions = [e.position for e in room.next_up]
+    rest_positions = [e.position for e in detail_1.nextUp]
+    assert ws_positions == rest_positions
+    assert len(set(rest_positions)) == 5
+    assert rest_positions == sorted(rest_positions)
+
+    # Exact deterministic tie-break order (immutable insertion order) across WS, REST, and rehydration
+    assert ws_order == queued_tracks
+    assert rest_order_1 == ws_order
+    assert rest_order_2 == ws_order
+    assert rehydrated_order == ws_order
+
+
+@pytest.mark.asyncio
+async def test_case_10_duplicate_sparse_positions_respaced_on_vote_for_rest_ws_equality(
+    state_mgr_db_engine: AsyncEngine,
+    test_lounge_id: str,
+):
+    """If DB rows ever have duplicate sparse positions, voting restores strictly increasing
+    positions so WS broadcasts and REST snapshots remain 100% aligned."""
+    from sqlalchemy import update
+    from app.services.lounge_service import get_lounge_detail
+
+    session_maker = create_session_maker(state_mgr_db_engine)
+    async with session_maker() as session:
+        await room_state_manager.add_track(session, test_lounge_id, "t_2002", "u_501")
+        await room_state_manager.add_track(session, test_lounge_id, "t_2003", "u_501")
+        await room_state_manager.add_track(session, test_lounge_id, "t_2004", "u_501")
+
+        # Simulate duplicate sparse positions in DB and force rehydration
+        await session.execute(
+            update(QueueEntry)
+            .where(QueueEntry.lounge_id == test_lounge_id)
+            .values(position=500)
+        )
+        await session.commit()
+        room_state_manager.clear_room_state(test_lounge_id)
+
+        room = await room_state_manager.vote_track(session, test_lounge_id, "t_2002", "u_501")
+        detail = await get_lounge_detail(session, test_lounge_id)
+
+    positions = [e.position for e in room.next_up]
+    assert len(set(positions)) == 3
+    assert positions == sorted(positions)
+    assert [e.track_id for e in room.next_up] == [e.trackId for e in detail.nextUp]

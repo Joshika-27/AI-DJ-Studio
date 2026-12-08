@@ -1,0 +1,472 @@
+{
+  "info": {
+    "_postman_id": "a1d570d0-2026-4f15-9a14-aidjstudiov100",
+    "name": "AI DJ Studio — REST API v1 (All 7 Routers)",
+    "description": "Complete Postman v2.1 collection covering all 7 FastAPI routers in AI DJ Studio: Health, Authentication & RBAC, Tracks & Acoustic Profiles, DJ Lounges / Queue / AI DJ, Soundclash Queue Battles, Hybrid Recommendation Engine, and User Dashboard & Session Analytics (REQ-086).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8000", "type": "string" },
+    { "key": "accessToken", "value": "", "type": "string" },
+    { "key": "refreshToken", "value": "", "type": "string" },
+    { "key": "trackId", "value": "t_2001", "type": "string" },
+    { "key": "loungeId", "value": "", "type": "string" },
+    { "key": "inviteCode", "value": "", "type": "string" },
+    { "key": "battleId", "value": "", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "1. Health",
+      "item": [
+        {
+          "name": "API & DB Health Check",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/health"
+          }
+        },
+        {
+          "name": "WebSocket Gateway Health Check",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/health/ws"
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Authentication & RBAC",
+      "item": [
+        {
+          "name": "Register Listener Account",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"guest@spotify-intern.local\",\n  \"password\": \"replace_with_user_password\",\n  \"displayName\": \"Guest Listener\",\n  \"preferences\": {\n    \"genreAffinity\": [\"High-Energy EDM\", \"Synthwave\"]\n  }\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/register"
+          }
+        },
+        {
+          "name": "Login (Auto-Saves accessToken & refreshToken)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const body = pm.response.json();",
+                  "  if (body.accessToken) pm.collectionVariables.set('accessToken', body.accessToken);",
+                  "  if (body.refreshToken) pm.collectionVariables.set('refreshToken', body.refreshToken);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"host@spotify-intern.local\",\n  \"password\": \"replace_with_seed_password\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/login"
+          }
+        },
+        {
+          "name": "Refresh Access Token",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/refresh"
+          }
+        },
+        {
+          "name": "Logout (Revoke Refresh Token)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/logout"
+          }
+        },
+        {
+          "name": "Current User Profile (/me)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          }
+        },
+        {
+          "name": "RBAC Check — Listener or Above",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/auth/rbac/listener"
+          }
+        },
+        {
+          "name": "RBAC Check — Co-DJ or Above",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/auth/rbac/co-dj"
+          }
+        },
+        {
+          "name": "RBAC Check — Host or Above",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/auth/rbac/host"
+          }
+        },
+        {
+          "name": "RBAC Check — Admin Only",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/auth/rbac/admin"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Tracks & Acoustic Profiles",
+      "item": [
+        {
+          "name": "List Catalog Tracks (Optional Filters)",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/tracks?camelotKey=8A&minBpm=110&maxBpm=135",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "tracks"],
+              "query": [
+                { "key": "camelotKey", "value": "8A", "disabled": true },
+                { "key": "minBpm", "value": "110", "disabled": true },
+                { "key": "maxBpm", "value": "135", "disabled": true }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Track Acoustic Profile & RAG Timeline",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/tracks/{{trackId}}/acoustic-profile"
+          }
+        },
+        {
+          "name": "Admin Upload Track Profile & Timeline",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Neon Horizon\",\n  \"artist\": \"Circuit Lab\",\n  \"durationSeconds\": 205,\n  \"audioAssetUrl\": \"/assets/audio/t_2001.wav\",\n  \"acoustic\": {\n    \"bpm\": 126.0,\n    \"camelotKey\": \"9A\",\n    \"energy\": 0.82,\n    \"valence\": 0.71\n  },\n  \"timeline\": [\n    {\n      \"id\": \"evt_custom_01\",\n      \"ts\": 16,\n      \"type\": \"trivia\",\n      \"text\": \"Recorded with hardware analog arpeggiators.\"\n    }\n  ]\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/admin/tracks"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. DJ Lounges, Queue & AI DJ",
+      "item": [
+        {
+          "name": "Create DJ Lounge (Auto-Saves loungeId & inviteCode)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "  const body = pm.response.json();",
+                  "  if (body.loungeId) pm.collectionVariables.set('loungeId', body.loungeId);",
+                  "  if (body.inviteCode) pm.collectionVariables.set('inviteCode', body.inviteCode);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"vibeProfile\": \"High-Energy EDM\",\n  \"seedTrackId\": \"t_2001\",\n  \"maxParticipants\": 50,\n  \"bpmTolerancePct\": 8,\n  \"soundclashEnabled\": true,\n  \"aiVerbosity\": \"standard\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges"
+          }
+        },
+        {
+          "name": "List DJ Lounges",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/lounges"
+          }
+        },
+        {
+          "name": "Get DJ Lounge Detail",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}"
+          }
+        },
+        {
+          "name": "Join DJ Lounge via Invite Code",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/lounges/join/{{inviteCode}}"
+          }
+        },
+        {
+          "name": "Start DJ Lounge (Host/Admin)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/start"
+          }
+        },
+        {
+          "name": "End DJ Lounge (Host/Admin)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/end"
+          }
+        },
+        {
+          "name": "Host Moderation Action (Lock / Mute / Remove / Set Role)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"lock\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/moderation"
+          }
+        },
+        {
+          "name": "Add Track to Next Up Queue",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"trackId\": \"t_2003\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/queue"
+          }
+        },
+        {
+          "name": "Upvote Track in Queue",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"trackId\": \"t_2003\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/queue/vote"
+          }
+        },
+        {
+          "name": "Override Queue (Promote / Remove / Force Segue)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"promote\",\n  \"trackId\": \"t_2003\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/queue/override"
+          }
+        },
+        {
+          "name": "Get Authoritative Queue State",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/queue"
+          }
+        },
+        {
+          "name": "AI DJ Harmonic Segue Decision & Transition Banter",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"currentTrackId\": \"t_2001\",\n  \"candidateTrackIds\": [\"t_2003\", \"t_2004\"]\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/ai/segue"
+          }
+        },
+        {
+          "name": "AI DJ Grounded RAG Q&A",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"question\": \"Where is the vocal sample from?\",\n  \"trackId\": \"t_2001\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/ai/qa"
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Soundclash Queue Battles",
+      "item": [
+        {
+          "name": "Submit Soundclash Candidate",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"trackId\": \"t_2003\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/soundclash/submit"
+          }
+        },
+        {
+          "name": "Open Soundclash Battle (Auto-Saves battleId)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "  const body = pm.response.json();",
+                  "  if (body.battleId) pm.collectionVariables.set('battleId', body.battleId);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"candidateTrackIds\": [\"t_2003\", \"t_2005\"],\n  \"durationSeconds\": 30\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/soundclash/open"
+          }
+        },
+        {
+          "name": "Vote in Open Soundclash Battle",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"trackId\": \"t_2003\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/soundclash/{{battleId}}/vote"
+          }
+        },
+        {
+          "name": "Resolve Soundclash Battle (Host/Co-DJ/Admin)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tieBreakTrackId\": \"t_2003\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/soundclash/{{battleId}}/resolve"
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Hybrid Recommendation Engine",
+      "item": [
+        {
+          "name": "Record Listening Interaction",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"trackId\": \"t_2001\",\n  \"playedSeconds\": 195,\n  \"completed\": true,\n  \"liked\": true,\n  \"coListenedWith\": []\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/interactions"
+          }
+        },
+        {
+          "name": "Get Personalized Recommendations",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/recommendations?limit=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "recommendations"],
+              "query": [{ "key": "limit", "value": "5" }]
+            }
+          }
+        },
+        {
+          "name": "Run Offline Precision@5 Evaluation (Host/Admin)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/recommendations/evaluate"
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. User Dashboard & Session Analytics",
+      "item": [
+        {
+          "name": "Get Personal User Dashboard",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/users/me/dashboard?recommendationLimit=5&includeRecommendations=true",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "users", "me", "dashboard"],
+              "query": [
+                { "key": "recommendationLimit", "value": "5" },
+                { "key": "includeRecommendations", "value": "true" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Reconciled Session Analytics",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/lounges/{{loungeId}}/analytics"
+          }
+        }
+      ]
+    }
+  ]
+}

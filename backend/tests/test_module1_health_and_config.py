@@ -217,3 +217,31 @@ def test_settings_environment_loading_and_no_hardcoded_secrets(monkeypatch: pyte
         {"token": "[REDACTED]"},
         {"safe": 1},
     ]
+
+
+def test_api_docs_enabled_in_development_and_disabled_in_production() -> None:
+    """Module 15 Phase 1: Swagger /docs, ReDoc /redoc, and /openapi.json are disabled when APP_ENV=production."""
+    dev_settings = Settings(
+        _env_file=None,
+        APP_ENV="development",
+        CORS_ORIGINS="http://localhost:5173",
+    )
+    dev_app = create_app(settings_override=dev_settings)
+    with TestClient(dev_app, raise_server_exceptions=False) as dev_client:
+        assert dev_client.get("/docs").status_code == 200
+        assert dev_client.get("/redoc").status_code == 200
+        assert dev_client.get("/openapi.json").status_code == 200
+
+    prod_settings = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        CORS_ORIGINS="https://aidj.example.com",
+        JWT_SECRET_KEY="prod_test_access_secret_key_min_32_bytes_alpha",
+        JWT_REFRESH_SECRET_KEY="prod_test_refresh_secret_key_min_32_bytes_beta",
+    )
+    prod_app = create_app(settings_override=prod_settings)
+    with TestClient(prod_app, raise_server_exceptions=False) as prod_client:
+        assert prod_client.get("/docs").status_code == 404
+        assert prod_client.get("/redoc").status_code == 404
+        assert prod_client.get("/openapi.json").status_code == 404
+        assert prod_client.get("/api/v1/health").status_code == 200

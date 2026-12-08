@@ -735,3 +735,120 @@ async def test_r03_database_expires_at_enforced_even_when_jwt_exp_not_reached(
             await session.execute(select(RefreshToken).where(RefreshToken.jti == jti))
         ).scalar_one()
         assert rec_after.revoked is True
+
+
+@pytest.mark.asyncio
+async def test_async_bcrypt_helpers_offload_to_worker_thread_and_preserve_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Module 15 Hardening: Async bcrypt wrappers run off the event-loop thread and keep rounds=12 & validation."""
+    import threading
+    import bcrypt as _bcrypt
+    from app.core.security import (
+        hash_password_async,
+        verify_password_async,
+        verify_password_constant_time_async,
+    )
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+
+    orig_hashpw = _bcrypt.hashpw
+    orig_checkpw = _bcrypt.checkpw
+
+    def _spy_hashpw(pw, salt):
+        observed_threads.append(threading.get_ident())
+        return orig_hashpw(pw, salt)
+
+    def _spy_checkpw(pw, hashed):
+        observed_threads.append(threading.get_ident())
+        return orig_checkpw(pw, hashed)
+
+    monkeypatch.setattr(_bcrypt, "hashpw", _spy_hashpw)
+    monkeypatch.setattr(_bcrypt, "checkpw", _spy_checkpw)
+
+    hashed = await hash_password_async("AsyncThreadPass2026!")
+    assert hashed.startswith("$2b$12$")
+    assert await verify_password_async("AsyncThreadPass2026!", hashed) is True
+    assert await verify_password_async("WrongPassword2026!", hashed) is False
+    assert await verify_password_constant_time_async("AsyncThreadPass2026!", hashed) is True
+    assert await verify_password_constant_time_async("AnyPassword2026!", None) is False
+
+    # Every bcrypt call ran on a worker thread, never on the asyncio event-loop thread
+    assert len(observed_threads) == 5
+    assert all(tid != loop_thread_id for tid in observed_threads)
+
+    # Password validation boundaries remain strictly enforced
+    with pytest.raises(ValueError):
+        await hash_password_async("short")
+    with pytest.raises(ValueError):
+        await hash_password_async("a" * 73)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_register_and_login_do_not_block_health_endpoint(
+    tmp_path,
+    test_settings: Settings,
+) -> None:
+    """Module 15 Hardening: Concurrent register/login bcrypt work must not block GET /api/v1/health."""
+    import asyncio
+    import time
+    import httpx
+    from app.db.session import configure_database, init_db
+
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'nonblock_auth.db').as_posix()}"
+    engine = configure_database(db_url)
+    await init_db(engine)
+
+    app = create_app(settings_override=test_settings)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as aclient:
+            # Warm up health once
+            warm = await aclient.get("/api/v1/health")
+            assert warm.status_code == 200
+
+            # Launch 4 concurrent bcrypt-heavy register/login requests on the same event loop
+            auth_tasks = [
+                asyncio.create_task(
+                    aclient.post(
+                        "/api/v1/auth/register",
+                        json={
+                            "email": f"nonblock_{i}@spotify-intern.local",
+                            "password": "NonBlockingPassword2026!",
+                            "displayName": f"NonBlock User {i}",
+                        },
+                    )
+                )
+                for i in range(2)
+            ] + [
+                asyncio.create_task(
+                    aclient.post(
+                        "/api/v1/auth/login",
+                        json={
+                            "email": f"absent_{i}@spotify-intern.local",
+                            "password": "NonBlockingPassword2026!",
+                        },
+                    )
+                )
+                for i in range(2)
+            ]
+
+            # Yield briefly so worker-thread bcrypt hashing is actively in flight
+            await asyncio.sleep(0.03)
+
+            t0 = time.perf_counter()
+            health_res = await aclient.get("/api/v1/health")
+            health_ms = (time.perf_counter() - t0) * 1000.0
+            health_finished_while_auth_running = any(not t.done() for t in auth_tasks)
+
+            auth_results = await asyncio.gather(*auth_tasks)
+    finally:
+        await engine.dispose()
+
+    assert health_res.status_code == 200
+    assert health_finished_while_auth_running is True, (
+        "GET /api/v1/health waited for bcrypt auth tasks instead of completing concurrently"
+    )
+    assert health_ms < 200.0, f"Expected non-blocked /health < 200ms, got {health_ms:.2f}ms"
+    assert [r.status_code for r in auth_results] == [201, 201, 401, 401]

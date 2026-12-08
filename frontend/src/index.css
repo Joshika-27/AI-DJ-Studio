@@ -288,3 +288,98 @@ body {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
 }
+
+/* Responsive mobile & tablet layout breakpoints (Module 15 Phase 1) */
+@media (max-width: 768px) {
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  .app-shell,
+  .main-container {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .top-navbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+    padding: 0.75rem 1rem;
+  }
+
+  .nav-tabs {
+    width: 100%;
+    gap: 0.4rem;
+  }
+
+  .nav-tab {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 0.4rem 0.65rem;
+    font-size: 0.82rem;
+  }
+
+  .user-status-bar {
+    width: 100%;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .main-container {
+    padding: 1rem 0.75rem;
+  }
+
+  .card {
+    padding: 0.85rem;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .card-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.9rem;
+  }
+
+  .card-grid .card > div:first-child {
+    flex-wrap: wrap;
+  }
+
+  .card audio {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .modal-backdrop {
+    padding: 0.65rem;
+    align-items: flex-end;
+  }
+
+  .modal-panel {
+    max-width: 100%;
+    max-height: 92vh;
+    padding: 1rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .brand-subtitle {
+    font-size: 0.7rem;
+  }
+
+  .user-status-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .btn {
+    padding: 0.45rem 0.8rem;
+    font-size: 0.84rem;
+  }
+}

@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import KNOWN_PLACEHOLDER_SECRETS, get_settings
 from app.core.logging import get_logger
-from app.core.security import hash_password, validate_password_bytes
+from app.core.security import hash_password_async, validate_password_bytes
 from app.db.session import get_session_maker, init_db
 from app.models.track import Track, TrackTimelineEvent
 from app.models.user import User
@@ -362,11 +362,11 @@ def _resolve_seed_password(
     return cleaned_pw
 
 
-def _get_seed_password_hash(password: str) -> str:
-    """Hash seed password via bcrypt with per-process caching to avoid redundant hashing across idempotent runs."""
+async def _get_seed_password_hash(password: str) -> str:
+    """Hash seed password via bcrypt off the event loop with per-process caching across idempotent runs."""
     cached = _CACHED_SEED_HASHES.get(password)
     if cached is None:
-        cached = hash_password(password)
+        cached = await hash_password_async(password)
         _CACHED_SEED_HASHES[password] = cached
     return cached
 
@@ -444,7 +444,7 @@ async def seed_database(
         app_env=app_env,
         allow_production=allow_production,
     )
-    pw_hash = _get_seed_password_hash(resolved_password)
+    pw_hash = await _get_seed_password_hash(resolved_password)
 
     users_created = 0
     tracks_created = 0

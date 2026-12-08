@@ -1086,3 +1086,80 @@ def test_8_dashboard_include_recommendations_flag(
         assert r_default.status_code == 200, r_default.text
         assert len(r_default.json()["recommendations"]) == 5
         assert call_count == 1
+
+
+def test_9_dashboard_presence_query_scoped_to_relevant_lounges(
+    m14_db_engine: AsyncEngine,
+    m14_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Module 15 Phase 1: Dashboard presence query is scoped to relevant lounges (no full-table scan)."""
+    from sqlalchemy import event as sa_event
+    import app.services.analytics.session_analytics as sa_mod
+
+    app = create_app(settings_override=m14_settings)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        host_token = _login_as(client, "host@spotify-intern.local")
+        listener_token = _login_as(client, "listener@spotify-intern.local")
+        codj_token = _login_as(client, "codj@spotify-intern.local")
+        admin_token = _login_as(client, "admin@spotify-intern.local")
+
+        # Relevant lounge: host + listener (u_502)
+        relevant_id, relevant_code = _create_and_start_lounge(client, host_token, seed_track_id="t_2001")
+        assert client.post(f"/api/v1/lounges/join/{relevant_code}", headers=_auth(listener_token)).status_code == 200
+
+        # Unrelated lounge: host + co_dj + admin (u_502 NEVER joins, chats, or interacts here)
+        unrelated_id, unrelated_code = _create_and_start_lounge(
+            client, host_token, seed_track_id="t_2002", vibe_profile="Unrelated VIP"
+        )
+        assert client.post(f"/api/v1/lounges/join/{unrelated_code}", headers=_auth(codj_token)).status_code == 200
+        assert client.post(f"/api/v1/lounges/join/{unrelated_code}", headers=_auth(admin_token)).status_code == 200
+
+        # Instrument SQL queries on queue_events AND _replay_presence_membership calls
+        queue_event_sqls: List[str] = []
+        replayed_lounge_ids: List[str] = []
+        orig_replay = sa_mod._replay_presence_membership
+
+        def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+            stmt_lower = " ".join(str(statement).lower().split())
+            if "from queue_events" in stmt_lower:
+                queue_event_sqls.append(stmt_lower)
+
+        def _tracking_replay(presence_events, host_user_id):
+            for evt in presence_events:
+                replayed_lounge_ids.append(evt.lounge_id)
+            return orig_replay(presence_events, host_user_id)
+
+        monkeypatch.setattr(sa_mod, "_replay_presence_membership", _tracking_replay)
+        sa_event.listen(m14_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+        try:
+            resp = client.get(
+                "/api/v1/users/me/dashboard?includeRecommendations=false",
+                headers=_auth(listener_token),
+            )
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+        finally:
+            sa_event.remove(m14_db_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+        # 1. Every queue_events query MUST filter by user_id or lounge_id IN (...) — zero full-table scan
+        assert len(queue_event_sqls) == 2
+        assert any("queue_events.user_id =" in q for q in queue_event_sqls)
+        assert any("queue_events.lounge_id in" in q for q in queue_event_sqls)
+        for q in queue_event_sqls:
+            assert ("queue_events.user_id =" in q) or ("queue_events.lounge_id in" in q), (
+                f"Unscoped queue_events query detected: {q}"
+            )
+
+        # 2. Unrelated lounge's presence events were NEVER loaded or replayed
+        assert replayed_lounge_ids, "Expected relevant lounge presence events to be replayed"
+        assert set(replayed_lounge_ids) == {relevant_id}
+        assert unrelated_id not in replayed_lounge_ids
+
+        # 3. Dashboard response contains only relevant_id with accurate participantCount=2
+        attended_ids = [lg["loungeId"] for lg in data["attendedLounges"]]
+        assert attended_ids == [relevant_id]
+        assert unrelated_id not in attended_ids
+        assert data["attendedLounges"][0]["participantCount"] == 2
+        assert [lg["loungeId"] for lg in data["activeLounges"]] == [relevant_id]

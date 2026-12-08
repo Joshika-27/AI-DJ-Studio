@@ -1,5 +1,6 @@
 """Password hashing, JWT access/refresh token management, input sanitization, and RBAC definitions (Module 3 — Remediated F-01..F-07)."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import html
@@ -193,6 +194,25 @@ def verify_password_constant_time(
     except ValueError:
         return False
     return bool(matched and password_hash is not None)
+
+
+async def hash_password_async(plain_password: str) -> str:
+    """Offload CPU-bound bcrypt hashing (rounds=12) to a worker thread so the async event loop is never blocked."""
+    return await asyncio.to_thread(hash_password, plain_password)
+
+
+async def verify_password_async(plain_password: str, password_hash: str) -> bool:
+    """Offload CPU-bound bcrypt verification to a worker thread."""
+    return await asyncio.to_thread(verify_password, plain_password, password_hash)
+
+
+async def verify_password_constant_time_async(
+    plain_password: str, password_hash: str | None
+) -> bool:
+    """Offload constant-time bcrypt verification (including dummy hash) to a worker thread."""
+    return await asyncio.to_thread(
+        verify_password_constant_time, plain_password, password_hash
+    )
 
 
 def hash_token(raw_token: str) -> str:

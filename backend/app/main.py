@@ -59,14 +59,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         await soundclash_service.shutdown_timers()
         await batch_persistence.stop()
 
+    is_production = settings.APP_ENV.strip().lower() == "production"
+
     app = FastAPI(
         title=settings.APP_NAME,
         version=settings.APP_VERSION,
         description=(
             "AI DJ Studio: Collaborative Live Queue Curation & Sentiment-Aware Audio Engine"
         ),
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
         lifespan=lifespan,
     )
     app.state.settings = settings

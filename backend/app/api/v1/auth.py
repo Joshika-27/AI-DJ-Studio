@@ -24,9 +24,9 @@ from app.core.security import (
     create_access_token,
     create_refresh_token_with_metadata,
     decode_refresh_token,
-    hash_password,
+    hash_password_async,
     hash_token,
-    verify_password_constant_time,
+    verify_password_constant_time_async,
 )
 from app.db.base import utc_now
 from app.db.session import get_db
@@ -105,9 +105,11 @@ async def register_user(
         )
 
     # F-01: Public registration ALWAYS assigns role='listener' on the server
+    # Module 15: Offload CPU-bound bcrypt hashing to worker thread to prevent event-loop blocking
+    hashed_pw = await hash_password_async(payload.password)
     user = User(
         email=payload.email,
-        password_hash=hash_password(payload.password),
+        password_hash=hashed_pw,
         display_name=payload.displayName,
         role="listener",
         preferences=payload.preferences.model_dump(),
@@ -166,7 +168,8 @@ async def login_user(
     user = (await db.execute(stmt)).scalar_one_or_none()
 
     # F-05: Always execute bcrypt verification even when user is None to prevent timing enumeration
-    password_ok = verify_password_constant_time(
+    # Module 15: Offload bcrypt verification to worker thread to prevent event-loop blocking
+    password_ok = await verify_password_constant_time_async(
         payload.password,
         user.password_hash if user is not None else None,
     )

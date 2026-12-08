@@ -740,24 +740,25 @@ async def get_user_dashboard(
         .all()
     )
 
-    # Presence events referencing current_user (either as actor user_id or payload.participantId)
-    presence_all = (
+    # Presence events where current_user joined (scoped to user_id — avoids full-table scan)
+    user_presence_rows = (
         await db.execute(
-            select(QueueEvent)
-            .where(QueueEvent.event_type == "presence")
-            .order_by(QueueEvent.ts.asc(), QueueEvent.created_at.asc(), QueueEvent.id.asc())
+            select(QueueEvent.lounge_id, QueueEvent.payload).where(
+                QueueEvent.event_type == "presence",
+                QueueEvent.user_id == uid,
+            )
         )
-    ).scalars().all()
+    ).all()
 
-    presence_by_lounge: Dict[str, List[QueueEvent]] = defaultdict(list)
     attended_ids: Set[str] = set()
-    for evt in presence_all:
-        presence_by_lounge[evt.lounge_id].append(evt)
-        payload = evt.payload if isinstance(evt.payload, dict) else {}
-        action = str(payload.get("action", "")).lower()
-        pid = str(payload.get("participantId") or evt.user_id or "").strip()
+    for lid, payload in user_presence_rows:
+        if not lid:
+            continue
+        payload_dict = payload if isinstance(payload, dict) else {}
+        action = str(payload_dict.get("action", "")).lower()
+        pid = str(payload_dict.get("participantId") or uid).strip()
         if action == "joined" and pid == uid:
-            attended_ids.add(evt.lounge_id)
+            attended_ids.add(lid)
 
     # Also include lounges where the user posted chats or recorded listening interactions
     chat_lounge_ids = set(
@@ -785,6 +786,22 @@ async def get_user_dashboard(
     attended_ids |= {lid for lid in (chat_lounge_ids | inter_lounge_ids) if lid}
 
     relevant_lounge_ids = hosted_ids | attended_ids
+
+    # Load presence events strictly scoped to the user's relevant lounges (uses idx_queue_events_lounge_ts)
+    presence_by_lounge: Dict[str, List[QueueEvent]] = defaultdict(list)
+    if relevant_lounge_ids:
+        scoped_presence = (
+            await db.execute(
+                select(QueueEvent)
+                .where(
+                    QueueEvent.event_type == "presence",
+                    QueueEvent.lounge_id.in_(list(relevant_lounge_ids)),
+                )
+                .order_by(QueueEvent.ts.asc(), QueueEvent.created_at.asc(), QueueEvent.id.asc())
+            )
+        ).scalars().all()
+        for evt in scoped_presence:
+            presence_by_lounge[evt.lounge_id].append(evt)
     lounges: List[DJLounge] = []
     if relevant_lounge_ids:
         lounges = (

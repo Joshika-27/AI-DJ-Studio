@@ -342,6 +342,13 @@ class RoomStateManager:
         for idx, entry in enumerate(entries):
             entry.position = (idx + 1) * DEFAULT_SPARSE_STEP
 
+    @staticmethod
+    async def _reset_stale_read_transaction(db: AsyncSession) -> None:
+        """End any read-only transaction opened before acquiring room_lock so the locked
+        SELECT reads the latest committed queue_version and QueueEntry rows (REQ-027)."""
+        if db.in_transaction() and not db.new and not db.dirty and not db.deleted:
+            await db.rollback()
+
     # --------------------------------------------------------------------------
     # Hydration from Database
     # --------------------------------------------------------------------------
@@ -504,6 +511,7 @@ class RoomStateManager:
     ) -> RoomState:
         """Add a track to the Next Up queue with sparse position assignment (REQ-020, REQ-054)."""
         async with self.get_room_lock(lounge_id):
+            await self._reset_stale_read_transaction(db)
             # Acquire PostgreSQL row lock on DJLounge
             lounge_stmt = (
                 select(DJLounge)
@@ -513,6 +521,7 @@ class RoomStateManager:
                     selectinload(DJLounge.current_track),
                     selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
                 )
+                .execution_options(populate_existing=True)
             )
             lounge = (await db.execute(lounge_stmt)).scalar_one_or_none()
             if lounge is None:
@@ -662,6 +671,7 @@ class RoomStateManager:
     ) -> RoomState:
         """Upvote a track in Next Up and deterministically re-sort the queue (REQ-021, REQ-027)."""
         async with self.get_room_lock(lounge_id):
+            await self._reset_stale_read_transaction(db)
             # Acquire PostgreSQL row lock on DJLounge
             lounge_stmt = (
                 select(DJLounge)
@@ -671,6 +681,7 @@ class RoomStateManager:
                     selectinload(DJLounge.current_track),
                     selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
                 )
+                .execution_options(populate_existing=True)
             )
             lounge = (await db.execute(lounge_stmt)).scalar_one_or_none()
             if lounge is None:
@@ -753,6 +764,14 @@ class RoomStateManager:
                         target_entry.position = prev_pos + (gap // 2)
                         room.next_up = new_sorted
 
+            # Guarantee strictly increasing sparse positions so DB-ordered REST snapshots
+            # (_build_queue_items) and WS broadcasts (RoomState.next_up) always agree 100% (REQ-027).
+            if any(
+                room.next_up[i].position >= room.next_up[i + 1].position
+                for i in range(len(room.next_up) - 1)
+            ):
+                self.re_space_positions(room.next_up)
+
             now_dt = utc_now()
             lounge.queue_version = prev_lounge_version + 1
             room.queue_version = lounge.queue_version
@@ -796,7 +815,7 @@ class RoomStateManager:
                     code="PERSISTENCE_FAILED",
                 ) from exc
 
-            return room
+            return room.clone()
 
     async def promote_track(
         self,
@@ -808,6 +827,7 @@ class RoomStateManager:
     ) -> RoomState:
         """Promote a track to head (or target slot) using sparse midpoint calculation (REQ-054)."""
         async with self.get_room_lock(lounge_id):
+            await self._reset_stale_read_transaction(db)
             # Acquire PostgreSQL row lock on DJLounge
             lounge_stmt = (
                 select(DJLounge)
@@ -817,6 +837,7 @@ class RoomStateManager:
                     selectinload(DJLounge.current_track),
                     selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
                 )
+                .execution_options(populate_existing=True)
             )
             lounge = (await db.execute(lounge_stmt)).scalar_one_or_none()
             if lounge is None:
@@ -966,6 +987,7 @@ class RoomStateManager:
     ) -> RoomState:
         """Remove a track from Next Up without renumbering remaining tracks (REQ-054)."""
         async with self.get_room_lock(lounge_id):
+            await self._reset_stale_read_transaction(db)
             # Acquire PostgreSQL row lock on DJLounge
             lounge_stmt = (
                 select(DJLounge)
@@ -975,6 +997,7 @@ class RoomStateManager:
                     selectinload(DJLounge.current_track),
                     selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
                 )
+                .execution_options(populate_existing=True)
             )
             lounge = (await db.execute(lounge_stmt)).scalar_one_or_none()
             if lounge is None:
@@ -1065,6 +1088,7 @@ class RoomStateManager:
     ) -> RoomState:
         """Advance queue: pop head of Next Up (or explicit target track) into Now Playing (REQ-015, REQ-020)."""
         async with self.get_room_lock(lounge_id):
+            await self._reset_stale_read_transaction(db)
             # Acquire PostgreSQL row lock on DJLounge
             lounge_stmt = (
                 select(DJLounge)
@@ -1074,6 +1098,7 @@ class RoomStateManager:
                     selectinload(DJLounge.current_track),
                     selectinload(DJLounge.queue_entries).selectinload(QueueEntry.track),
                 )
+                .execution_options(populate_existing=True)
             )
             lounge = (await db.execute(lounge_stmt)).scalar_one_or_none()
             if lounge is None:
